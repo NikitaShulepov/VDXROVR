@@ -69,6 +69,8 @@ class ChromiumPageSource final
     KneeboardViewID,
     std::string_view,
     const nlohmann::json& arg);
+  void SendTextInput(KneeboardViewID, std::string_view utf8Text);
+  void SendKeyInput(KneeboardViewID, uint16_t virtualKey, uint8_t modifiers);
 
   bool HasDeveloperTools(PageID) const override { return true; }
   fire_and_forget OpenDeveloperToolsWindow(KneeboardViewID, PageID) override;

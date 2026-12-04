@@ -14,6 +14,8 @@
 #include <Windows.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <optional>
 
@@ -29,8 +31,10 @@ struct InjectedPoint {
 }// namespace
 
 static unsigned int gInjecting = 0;
+static bool gHasInjected = false;
 static std::chrono::steady_clock::time_point gLastInjectedAt {};
 static std::optional<InjectedPoint> gInjectedPoint;
+static uint32_t gInjectedButtons = 0;
 static std::atomic_flag gHaveDetours;
 static HWND gTopLevelWindow {};
 
@@ -40,11 +44,14 @@ auto& FunctionTable() {
       &GetForegroundWindow;
     decltype(&SetForegroundWindow) gPFN_SetForegroundWindow =
       &SetForegroundWindow;
+    decltype(&GetActiveWindow) gPFN_GetActiveWindow = &GetActiveWindow;
     decltype(&GetCursorPos) gPFN_GetCursorPos = &GetCursorPos;
     decltype(&GetPhysicalCursorPos) gPFN_GetPhysicalCursorPos =
       &GetPhysicalCursorPos;
     decltype(&GetMessagePos) gPFN_GetMessagePos = &GetMessagePos;
     decltype(&GetFocus) gPFN_GetFocus = &GetFocus;
+    decltype(&GetKeyState) gPFN_GetKeyState = &GetKeyState;
+    decltype(&GetAsyncKeyState) gPFN_GetAsyncKeyState = &GetAsyncKeyState;
     decltype(&IsWindowEnabled) gPFN_IsWindowEnabled = &IsWindowEnabled;
     decltype(&IsWindowVisible) gPFN_IsWindowVisible = &IsWindowVisible;
     decltype(&WindowFromPoint) gPFN_WindowFromPoint = &WindowFromPoint;
@@ -55,14 +62,40 @@ auto& FunctionTable() {
 static HWND gLastSetForegroundWindow {};
 
 static bool ShouldInject() {
-  return gInjecting
-    || (std::chrono::steady_clock::now() - gLastInjectedAt
-        > std::chrono::milliseconds(100));
+  if (!gTopLevelWindow) {
+    return false;
+  }
+  if (gInjecting > 0) {
+    return true;
+  }
+  if (!gHasInjected) {
+    return false;
+  }
+  const auto elapsed = std::chrono::steady_clock::now() - gLastInjectedAt;
+  return elapsed >= std::chrono::milliseconds(0)
+    && elapsed < std::chrono::milliseconds(25);
+}
+
+static bool HasActiveInjectedPoint() {
+  return gInjectedPoint.has_value() && ShouldInject();
+}
+
+static bool BelongsToCapturedWindow(HWND hwnd) {
+  if (!hwnd || !gTopLevelWindow) {
+    return false;
+  }
+  if (hwnd == gTopLevelWindow) {
+    return true;
+  }
+  if (GetAncestor(hwnd, GA_ROOTOWNER) == gTopLevelWindow) {
+    return true;
+  }
+  return GetWindow(hwnd, GW_OWNER) == gTopLevelWindow;
 }
 
 static BOOL WINAPI SetForegroundWindow_Hook(HWND hwnd) {
   gLastSetForegroundWindow = hwnd;
-  if (ShouldInject()) {
+  if (gInjecting > 0 && gTopLevelWindow) {
     return TRUE;
   }
   return FunctionTable().gPFN_SetForegroundWindow(hwnd);
@@ -70,13 +103,20 @@ static BOOL WINAPI SetForegroundWindow_Hook(HWND hwnd) {
 
 static HWND WINAPI GetForegroundWindow_Hook() {
   if (ShouldInject()) {
-    return gLastSetForegroundWindow;
+    return gLastSetForegroundWindow ? gLastSetForegroundWindow : gTopLevelWindow;
   }
   return FunctionTable().gPFN_GetForegroundWindow();
 }
 
+static HWND WINAPI GetActiveWindow_Hook() {
+  if (ShouldInject()) {
+    return gLastSetForegroundWindow ? gLastSetForegroundWindow : gTopLevelWindow;
+  }
+  return FunctionTable().gPFN_GetActiveWindow();
+}
+
 static BOOL WINAPI GetCursorPos_Hook(LPPOINT lpPoint) {
-  if (gInjectedPoint) {
+  if (lpPoint && HasActiveInjectedPoint()) {
     *lpPoint = gInjectedPoint->mScreenPoint;
     return TRUE;
   }
@@ -84,8 +124,7 @@ static BOOL WINAPI GetCursorPos_Hook(LPPOINT lpPoint) {
 }
 
 static BOOL WINAPI GetPhysicalCursorPos_Hook(LPPOINT lpPoint) {
-  // TODO: test with multiple DPIs
-  if (gInjectedPoint) {
+  if (lpPoint && HasActiveInjectedPoint()) {
     *lpPoint = gInjectedPoint->mScreenPoint;
     return TRUE;
   }
@@ -93,36 +132,72 @@ static BOOL WINAPI GetPhysicalCursorPos_Hook(LPPOINT lpPoint) {
 }
 
 static DWORD WINAPI GetMessagePos_Hook() {
-  if (gInjectedPoint) {
-    return gInjectedPoint->mScreenPoint.x
-      + (gInjectedPoint->mScreenPoint.y << sizeof(DWORD) * 4);
+  if (HasActiveInjectedPoint()) {
+    const auto x = static_cast<DWORD>(
+      static_cast<uint16_t>(gInjectedPoint->mScreenPoint.x));
+    const auto y = static_cast<DWORD>(
+      static_cast<uint16_t>(gInjectedPoint->mScreenPoint.y));
+    return x | (y << 16);
   }
   return FunctionTable().gPFN_GetMessagePos();
 }
 
 static HWND WINAPI GetFocus_Hook() {
   if (ShouldInject()) {
-    return gLastSetForegroundWindow;
+    if (gInjectedPoint && gInjectedPoint->mHwnd) {
+      return gInjectedPoint->mHwnd;
+    }
+    return gLastSetForegroundWindow ? gLastSetForegroundWindow : gTopLevelWindow;
   }
   return FunctionTable().gPFN_GetFocus();
 }
 
+static SHORT WINAPI GetKeyState_Hook(int nVirtKey) {
+  if (gInjecting > 0 && gTopLevelWindow) {
+    if (nVirtKey == VK_LBUTTON) {
+      return (gInjectedButtons & 1u) ? static_cast<SHORT>(0x8000) : 0;
+    }
+    if (nVirtKey == VK_RBUTTON) {
+      return (gInjectedButtons & 2u) ? static_cast<SHORT>(0x8000) : 0;
+    }
+    if (nVirtKey == VK_MBUTTON) {
+      return (gInjectedButtons & 4u) ? static_cast<SHORT>(0x8000) : 0;
+    }
+  }
+  return FunctionTable().gPFN_GetKeyState(nVirtKey);
+}
+
+static SHORT WINAPI GetAsyncKeyState_Hook(int vKey) {
+  if (gInjecting > 0 && gTopLevelWindow) {
+    if (vKey == VK_LBUTTON) {
+      return (gInjectedButtons & 1u) ? static_cast<SHORT>(0x8000) : 0;
+    }
+    if (vKey == VK_RBUTTON) {
+      return (gInjectedButtons & 2u) ? static_cast<SHORT>(0x8000) : 0;
+    }
+    if (vKey == VK_MBUTTON) {
+      return (gInjectedButtons & 4u) ? static_cast<SHORT>(0x8000) : 0;
+    }
+  }
+  return FunctionTable().gPFN_GetAsyncKeyState(vKey);
+}
+
 static BOOL WINAPI IsWindowEnabled_Hook(HWND hwnd) {
-  if (ShouldInject()) {
-    return GetAncestor(hwnd, GA_ROOTOWNER) == gTopLevelWindow;
+  if (ShouldInject() && BelongsToCapturedWindow(hwnd)) {
+    return TRUE;
   }
   return FunctionTable().gPFN_IsWindowEnabled(hwnd);
 }
 
 static BOOL WINAPI IsWindowVisible_Hook(HWND hwnd) {
-  if (!gTopLevelWindow) {
-    return FunctionTable().gPFN_IsWindowVisible(hwnd);
+  if (ShouldInject() && BelongsToCapturedWindow(hwnd)) {
+    return TRUE;
   }
-  return GetAncestor(hwnd, GA_ROOTOWNER) == gTopLevelWindow;
+  return FunctionTable().gPFN_IsWindowVisible(hwnd);
 }
 
 static HWND WINAPI WindowFromPoint_Hook(POINT point) {
-  if (gInjectedPoint) {
+  if (HasActiveInjectedPoint()) {
     return gInjectedPoint->mHwnd;
   }
   return FunctionTable().gPFN_WindowFromPoint(point);
@@ -138,10 +213,13 @@ static void InstallDetours() {
   auto& funcs = FunctionTable();
   DetourAttach(&funcs.gPFN_GetForegroundWindow, &GetForegroundWindow_Hook);
   DetourAttach(&funcs.gPFN_SetForegroundWindow, &SetForegroundWindow_Hook);
+  DetourAttach(&funcs.gPFN_GetActiveWindow, &GetActiveWindow_Hook);
   DetourAttach(&funcs.gPFN_GetCursorPos, &GetCursorPos_Hook);
   DetourAttach(&funcs.gPFN_GetPhysicalCursorPos, &GetPhysicalCursorPos_Hook);
   DetourAttach(&funcs.gPFN_GetMessagePos, &GetMessagePos_Hook);
   DetourAttach(&funcs.gPFN_GetFocus, &GetFocus_Hook);
+  DetourAttach(&funcs.gPFN_GetKeyState, &GetKeyState_Hook);
+  DetourAttach(&funcs.gPFN_GetAsyncKeyState, &GetAsyncKeyState_Hook);
   DetourAttach(&funcs.gPFN_IsWindowEnabled, &IsWindowEnabled_Hook);
   DetourAttach(&funcs.gPFN_IsWindowVisible, &IsWindowVisible_Hook);
   DetourAttach(&funcs.gPFN_WindowFromPoint, &WindowFromPoint_Hook);
@@ -158,10 +236,13 @@ static void UninstallDetours() {
   auto& funcs = FunctionTable();
   DetourDetach(&funcs.gPFN_GetForegroundWindow, &GetForegroundWindow_Hook);
   DetourDetach(&funcs.gPFN_SetForegroundWindow, &SetForegroundWindow_Hook);
+  DetourDetach(&funcs.gPFN_GetActiveWindow, &GetActiveWindow_Hook);
   DetourDetach(&funcs.gPFN_GetCursorPos, &GetCursorPos_Hook);
   DetourDetach(&funcs.gPFN_GetPhysicalCursorPos, &GetPhysicalCursorPos_Hook);
   DetourDetach(&funcs.gPFN_GetMessagePos, &GetMessagePos_Hook);
   DetourDetach(&funcs.gPFN_GetFocus, &GetFocus_Hook);
+  DetourDetach(&funcs.gPFN_GetKeyState, &GetKeyState_Hook);
+  DetourDetach(&funcs.gPFN_GetAsyncKeyState, &GetAsyncKeyState_Hook);
   DetourDetach(&funcs.gPFN_IsWindowEnabled, &IsWindowEnabled_Hook);
   DetourDetach(&funcs.gPFN_IsWindowVisible, &IsWindowVisible_Hook);
   DetourDetach(&funcs.gPFN_WindowFromPoint, &WindowFromPoint_Hook);
@@ -186,22 +267,40 @@ static bool ProcessControlMessage(
       InstallDetours();
       break;
     case WParam::StartInjection:
-      gInjecting++;
+      gInjecting = 1;
+      gHasInjected = true;
       gTopLevelWindow = reinterpret_cast<HWND>(lParam);
       gLastSetForegroundWindow = gTopLevelWindow;
       gLastInjectedAt = std::chrono::steady_clock::now();
       InstallDetours();
       break;
     case WParam::EndInjection:
-      gInjecting--;
-      if (!gInjecting) {
-        gInjectedPoint = {};
-        gLastSetForegroundWindow = {};
+      gInjecting = 0;
+      if (lParam != 0) {
+        gHasInjected = false;
+        gInjectedPoint.reset();
+        gInjectedButtons = 0;
+      } else {
+        gLastInjectedAt = std::chrono::steady_clock::now();
       }
       break;
   }
 
   return true;
+}
+
+static void UpdateInjectedButtonsFromWParam(WPARAM wParam) {
+  uint32_t buttons = 0;
+  if (wParam & MK_LBUTTON) {
+    buttons |= 1u;
+  }
+  if (wParam & MK_RBUTTON) {
+    buttons |= 2u;
+  }
+  if (wParam & MK_MBUTTON) {
+    buttons |= 4u;
+  }
+  gInjectedButtons = buttons;
 }
 
 static bool
@@ -215,7 +314,16 @@ ProcessMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
   }
 
   switch (message) {
-    case WM_MOUSEMOVE: {
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_RBUTTONDBLCLK:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_MBUTTONDBLCLK: {
       const POINT clientPoint {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
       POINT screenPoint {clientPoint};
       ClientToScreen(hwnd, &screenPoint);
@@ -223,6 +331,44 @@ ProcessMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         .mHwnd = hwnd,
         .mScreenPoint = screenPoint,
       };
+      UpdateInjectedButtonsFromWParam(wParam);
+      if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
+        gInjectedButtons |= 1u;
+      } else if (message == WM_LBUTTONUP) {
+        gInjectedButtons &= ~1u;
+      } else if (message == WM_RBUTTONDOWN || message == WM_RBUTTONDBLCLK) {
+        gInjectedButtons |= 2u;
+      } else if (message == WM_RBUTTONUP) {
+        gInjectedButtons &= ~2u;
+      } else if (message == WM_MBUTTONDOWN || message == WM_MBUTTONDBLCLK) {
+        gInjectedButtons |= 4u;
+      } else if (message == WM_MBUTTONUP) {
+        gInjectedButtons &= ~4u;
+      }
+      gHasInjected = true;
+      gLastInjectedAt = std::chrono::steady_clock::now();
+    }
+      return false;
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+    case WM_NCMOUSEMOVE:
+    case WM_NCLBUTTONDOWN:
+    case WM_NCLBUTTONUP:
+    case WM_NCLBUTTONDBLCLK:
+    case WM_NCRBUTTONDOWN:
+    case WM_NCRBUTTONUP:
+    case WM_NCMBUTTONDOWN:
+    case WM_NCMBUTTONUP: {
+      const POINT screenPoint {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      gInjectedPoint = InjectedPoint {
+        .mHwnd = hwnd,
+        .mScreenPoint = screenPoint,
+      };
+      if (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) {
+        UpdateInjectedButtonsFromWParam(GET_KEYSTATE_WPARAM(wParam));
+      }
+      gHasInjected = true;
+      gLastInjectedAt = std::chrono::steady_clock::now();
     }
       return false;
     case WM_MOUSELEAVE:

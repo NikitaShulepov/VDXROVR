@@ -36,17 +36,20 @@ Handles InstallHooks(HWND hwnd) {
   ret.mLibrary.reset(LoadLibraryW(hookPath.c_str()));
   if (!ret.mLibrary) {
     dprint("Failed to load hook library: {}", GetLastError());
+    return {};
   }
 
   auto msgProc =
     GetProcAddress(ret.mLibrary.get(), "GetMsgProc_WindowCaptureHook");
   if (!msgProc) {
     dprint("Failed to find msgProc hook address: {}", GetLastError());
+    return {};
   }
   auto wndProc =
     GetProcAddress(ret.mLibrary.get(), "CallWndProc_WindowCaptureHook");
-  if (!msgProc) {
+  if (!wndProc) {
     dprint("Failed to find wndProc hook address: {}", GetLastError());
+    return {};
   }
 
   ret.mMessageHook.reset(SetWindowsHookExW(

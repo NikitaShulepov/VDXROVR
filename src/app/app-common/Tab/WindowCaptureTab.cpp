@@ -102,6 +102,29 @@ void WindowCaptureTab::PostCursorEvent(
   }
 }
 
+void WindowCaptureTab::SendTextInput(std::string_view utf8Text) {
+  if (mSendInput && mDelegate) {
+    mDelegate->SendTextInput(utf8Text);
+  }
+}
+
+void WindowCaptureTab::SendKeyInput(uint16_t virtualKey, uint8_t modifiers) {
+  if (mSendInput && mDelegate) {
+    mDelegate->SendKeyInput(virtualKey, modifiers);
+  }
+}
+
+bool WindowCaptureTab::ToggleFocusForTyping() {
+  if (mSendInput && mDelegate) {
+    return mDelegate->ToggleFocusForTyping();
+  }
+  return false;
+}
+
+bool WindowCaptureTab::IsFocusForTypingActive() const noexcept {
+  return mDelegate && mDelegate->IsFocusForTypingActive();
+}
+
 WindowCaptureTab::WindowCaptureTab(
   const audited_ptr<DXResources>& dxr,
   KneeboardState* kbs,
@@ -215,6 +238,9 @@ task<bool> WindowCaptureTab::TryToStartCapture(HWND hwnd) {
     co_await mDelegate->DisposeAsync();
   }
   mDelegate = source;
+  if (mSendInput) {
+    mDelegate->InstallWindowHooks(hwnd);
+  }
   co_await this->SetDelegates({source});
   this->AddEventListener(
     source->evWindowClosedEvent,

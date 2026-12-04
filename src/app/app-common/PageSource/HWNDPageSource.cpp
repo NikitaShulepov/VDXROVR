@@ -33,7 +33,10 @@
 #include <Windows.Graphics.Capture.Interop.h>
 #include <Windows.Graphics.DirectX.Direct3D11.interop.h>
 
+#include <algorithm>
+#include <cmath>
 #include <mutex>
+#include <vector>
 
 #include <dwmapi.h>
 #include <wow64apiset.h>
@@ -219,10 +222,19 @@ HWNDPageSource::CreateWGCaptureItem() {
 
 VDXROVR::fire_and_forget HWNDPageSource::InitializeInputHook() noexcept {
   auto weak = weak_from_this();
+  auto uiThread = mUIThread;
   co_await winrt::resume_after(std::chrono::milliseconds(100));
   auto self = weak.lock();
   if (!self) {
     co_return;
+  }
+  co_await uiThread;
+  if (!mCaptureWindow || !IsWindow(mCaptureWindow)) {
+    co_return;
+  }
+  InstallWindowHooks(mCaptureWindow);
+  if (mInputWindow && mInputWindow != mCaptureWindow) {
+    InstallWindowHooks(mInputWindow);
   }
   PostMessageW(
     mCaptureWindow,
@@ -270,6 +282,12 @@ task<void> HWNDPageSource::DisposeAsync() noexcept {
   auto thread = mUIThread;
 
   this->RemoveAllEventListeners();
+  mFocusForTypingActive = false;
+  this->EndSeamlessInteraction();
+  if (mSavedForegroundWindow && IsWindow(mSavedForegroundWindow)) {
+    SetForegroundWindow(mSavedForegroundWindow);
+  }
+  mSavedForegroundWindow = {};
   for (auto& [hwnd, handles]: mHooks) {
     if (handles.mHook32Subprocess) {
       TerminateProcess(handles.mHook32Subprocess.get(), 0);
@@ -327,110 +345,890 @@ PixelSize HWNDPageSource::GetSwapchainDimensions(
   };
 }
 
-static std::tuple<HWND, POINT> RecursivelyResolveWindowAndPoint(
-  HWND parent,
-  const POINT& originalPoint) {
-  // Adjust to client rect
-  POINT clientScreenOrigin {0, 0};
-  ClientToScreen(parent, &clientScreenOrigin);
-  RECT windowRect {};
-  GetWindowRect(parent, &windowRect);
-  const auto clientLeft = clientScreenOrigin.x - windowRect.left;
-  const auto clientTop = clientScreenOrigin.y - windowRect.top;
+namespace {
 
-  POINT clientPoint {originalPoint.x - clientLeft, originalPoint.y - clientTop};
-  ClientToScreen(parent, &clientPoint);
-  const POINT screenPoint {clientPoint};
+LRESULT SafeSendMessage(
+  HWND hwnd,
+  UINT msg,
+  WPARAM wParam,
+  LPARAM lParam,
+  UINT timeoutMs = 50) {
+  DWORD_PTR result = 0;
+  if (!SendMessageTimeoutW(
+        hwnd,
+        msg,
+        wParam,
+        lParam,
+        SMTO_ABORTIFHUNG | SMTO_NORMAL,
+        timeoutMs,
+        &result)) {
+    return 0;
+  }
+  return static_cast<LRESULT>(result);
+}
 
-  while (true) {
+std::optional<POINT> MapCursorToScreenPoint(
+  HWND captureWindow,
+  HWNDPageSource::CaptureArea captureArea,
+  const PixelSize& contentSize,
+  float evX,
+  float evY) {
+  if (!captureWindow || !IsWindow(captureWindow) || IsIconic(captureWindow)) {
+    return std::nullopt;
+  }
+
+  RECT screenRect {};
+  if (captureArea == HWNDPageSource::CaptureArea::ClientArea) {
+    RECT clientRect {};
+    if (!GetClientRect(captureWindow, &clientRect)) {
+      return std::nullopt;
+    }
+    POINT origin {0, 0};
+    if (!ClientToScreen(captureWindow, &origin)) {
+      return std::nullopt;
+    }
+    screenRect.left = origin.x + clientRect.left;
+    screenRect.top = origin.y + clientRect.top;
+    screenRect.right = origin.x + clientRect.right;
+    screenRect.bottom = origin.y + clientRect.bottom;
+  } else {
+    if (
+      DwmGetWindowAttribute(
+        captureWindow,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &screenRect,
+        sizeof(screenRect))
+      != S_OK) {
+      if (!GetWindowRect(captureWindow, &screenRect)) {
+        return std::nullopt;
+      }
+    }
+  }
+
+  const LONG rectW = screenRect.right - screenRect.left;
+  const LONG rectH = screenRect.bottom - screenRect.top;
+  if (rectW <= 0 || rectH <= 0) {
+    return std::nullopt;
+  }
+
+  const float contentW =
+    contentSize.mWidth > 0 ? static_cast<float>(contentSize.mWidth) : static_cast<float>(rectW);
+  const float contentH =
+    contentSize.mHeight > 0 ? static_cast<float>(contentSize.mHeight) : static_cast<float>(rectH);
+
+  const float u = std::clamp(evX / (std::max)(1.0f, contentW), 0.0f, 1.0f);
+  const float v = std::clamp(evY / (std::max)(1.0f, contentH), 0.0f, 1.0f);
+
+  const LONG x = std::clamp(
+    screenRect.left + static_cast<LONG>(std::lround(u * static_cast<float>(rectW - 1))),
+    screenRect.left,
+    screenRect.right - 1);
+  const LONG y = std::clamp(
+    screenRect.top + static_cast<LONG>(std::lround(v * static_cast<float>(rectH - 1))),
+    screenRect.top,
+    screenRect.bottom - 1);
+  return POINT {x, y};
+}
+
+struct PopupSearchState {
+  HWND mCaptureWindow {};
+  DWORD mProcessId {};
+  POINT mScreenPoint {};
+  HWND mFound {};
+};
+
+BOOL CALLBACK EnumPopupWindowProc(HWND hwnd, LPARAM lParam) {
+  auto* state = reinterpret_cast<PopupSearchState*>(lParam);
+  if (hwnd == state->mCaptureWindow) {
+    // Reached the captured window in Z-order; nothing below it can cover it.
+    return FALSE;
+  }
+  if (!IsWindowVisible(hwnd)) {
+    return TRUE;
+  }
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid != state->mProcessId) {
+    return TRUE;
+  }
+  const auto style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+  const auto exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+  if (exStyle & WS_EX_TRANSPARENT) {
+    return TRUE;
+  }
+  const bool ownedByCapture =
+    GetWindow(hwnd, GW_OWNER) == state->mCaptureWindow
+    || GetAncestor(hwnd, GA_ROOTOWNER) == state->mCaptureWindow;
+  const bool isPopup = (style & WS_POPUP) != 0;
+  if (!ownedByCapture && !isPopup) {
+    return TRUE;
+  }
+  RECT r {};
+  if (!GetWindowRect(hwnd, &r) || !PtInRect(&r, state->mScreenPoint)) {
+    return TRUE;
+  }
+  state->mFound = hwnd;
+  return FALSE;
+}
+
+HWND FindSameProcessPopupAtPoint(HWND captureWindow, POINT screenPoint) {
+  DWORD pid = 0;
+  GetWindowThreadProcessId(captureWindow, &pid);
+  if (!pid) {
+    return nullptr;
+  }
+  PopupSearchState state {
+    .mCaptureWindow = captureWindow,
+    .mProcessId = pid,
+    .mScreenPoint = screenPoint,
+    .mFound = nullptr,
+  };
+  EnumWindows(&EnumPopupWindowProc, reinterpret_cast<LPARAM>(&state));
+  return state.mFound;
+}
+
+std::tuple<HWND, POINT> ResolveWindowAndPoint(
+  HWND rootWindow,
+  POINT screenPoint) {
+  HWND current = rootWindow;
+  POINT clientPoint = screenPoint;
+  for (int depth = 0; depth < 32; ++depth) {
     clientPoint = screenPoint;
-    ScreenToClient(parent, &clientPoint);
-    const auto child =
-      ChildWindowFromPointEx(parent, clientPoint, CWP_SKIPTRANSPARENT);
-    if (child == parent) {
+    ScreenToClient(current, &clientPoint);
+    const auto child = ChildWindowFromPointEx(
+      current,
+      clientPoint,
+      CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
+    if (!child || child == current) {
       break;
     }
-    parent = child;
+    current = child;
   }
-  return {parent, clientPoint};
+  clientPoint = screenPoint;
+  ScreenToClient(current, &clientPoint);
+  return {current, clientPoint};
+}
+
+void BringWindowToForegroundRobust(HWND hwnd) {
+  if (!hwnd || !IsWindow(hwnd)) {
+    return;
+  }
+  if (IsIconic(hwnd)) {
+    ShowWindowAsync(hwnd, SW_RESTORE);
+  }
+  if (GetForegroundWindow() == hwnd) {
+    return;
+  }
+  // Never call AttachThreadInput from our UI thread to an external VR game or
+  // captured app thread: linking Win32 input queues can deadlock our UI frame
+  // loop (freezing WGC capture and blocking clean app shutdown).
+  AllowSetForegroundWindow(ASFW_ANY);
+  SetWindowPos(
+    hwnd,
+    HWND_TOP,
+    0,
+    0,
+    0,
+    0,
+    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+  SetForegroundWindow(hwnd);
+}
+
+void ScreenPointToAbsoluteMouse(POINT screenPoint, LONG& outX, LONG& outY) {
+  const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+  const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+  const int vw = (std::max)(2, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+  const int vh = (std::max)(2, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+  outX = static_cast<LONG>(
+    std::lround((static_cast<double>(screenPoint.x - vx) * 65535.0) / static_cast<double>(vw - 1)));
+  outY = static_cast<LONG>(
+    std::lround((static_cast<double>(screenPoint.y - vy) * 65535.0) / static_cast<double>(vh - 1)));
+}
+
+}// namespace
+
+bool HWNDPageSource::HasActiveHookFor(HWND target) const {
+  const auto check = [&](HWND h) {
+    if (!h) {
+      return false;
+    }
+    const auto it = mHooks.find(h);
+    if (it == mHooks.end()) {
+      return false;
+    }
+    return it->second.mHooks64.IsValid() || static_cast<bool>(it->second.mHook32Subprocess);
+  };
+  return check(target) || check(mCaptureWindow) || check(mInputWindow);
+}
+
+bool HWNDPageSource::IsWindowFromCapturedProcess(HWND hwnd) const {
+  if (!hwnd || !mCaptureWindow || !IsWindow(hwnd) || !IsWindow(mCaptureWindow)) {
+    return false;
+  }
+  if (hwnd == mCaptureWindow || hwnd == mInputWindow) {
+    return true;
+  }
+  if (
+    GetAncestor(hwnd, GA_ROOT) == mCaptureWindow
+    || GetAncestor(hwnd, GA_ROOTOWNER) == mCaptureWindow
+    || GetWindow(hwnd, GW_OWNER) == mCaptureWindow) {
+    return true;
+  }
+  DWORD capturePid = 0;
+  DWORD targetPid = 0;
+  GetWindowThreadProcessId(mCaptureWindow, &capturePid);
+  GetWindowThreadProcessId(hwnd, &targetPid);
+  return capturePid != 0 && capturePid == targetPid;
+}
+
+bool HWNDPageSource::IsPointOwnedByCapturedProcess(POINT screenPoint) const {
+  if (!mCaptureWindow || !IsWindow(mCaptureWindow) || IsIconic(mCaptureWindow)) {
+    return false;
+  }
+  const HWND hit = WindowFromPoint(screenPoint);
+  if (!hit) {
+    return false;
+  }
+  return this->IsWindowFromCapturedProcess(hit);
+}
+
+bool HWNDPageSource::BeginSeamlessInteraction(std::optional<POINT> verifyPoint) {
+  if (!mCaptureWindow || !IsWindow(mCaptureWindow)) {
+    return false;
+  }
+  if (!mSeamlessSessionActive) {
+    POINT cur {};
+    if (GetCursorPos(&cur) != FALSE) {
+      mSavedCursorPos = cur;
+      mHasSavedCursorPos = true;
+    }
+    const HWND fg = GetForegroundWindow();
+    if (fg && !this->IsWindowFromCapturedProcess(fg)) {
+      mSavedForegroundWindow = fg;
+    }
+    mSeamlessSessionActive = true;
+  }
+  ++mSeamlessGen;
+  mLastInteractionAt = std::chrono::steady_clock::now();
+
+  if (IsIconic(mCaptureWindow)) {
+    ShowWindowAsync(mCaptureWindow, SW_RESTORE);
+  }
+  const HWND curFg = GetForegroundWindow();
+  if (!this->IsWindowFromCapturedProcess(curFg)) {
+    BringWindowToForegroundRobust(mCaptureWindow);
+  }
+
+  if (verifyPoint && !this->IsPointOwnedByCapturedProcess(*verifyPoint)) {
+    SetWindowPos(
+      mCaptureWindow,
+      HWND_TOP,
+      0,
+      0,
+      0,
+      0,
+      SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+    BringWindowToForegroundRobust(mCaptureWindow);
+  }
+
+  return !verifyPoint || this->IsPointOwnedByCapturedProcess(*verifyPoint);
+}
+
+void HWNDPageSource::EndSeamlessInteraction() {
+  if (!mSeamlessSessionActive) {
+    return;
+  }
+  mSeamlessSessionActive = false;
+  ++mSeamlessGen;
+  if (mHasSavedCursorPos) {
+    SetCursorPos(mSavedCursorPos.x, mSavedCursorPos.y);
+    mHasSavedCursorPos = false;
+  }
+  if (
+    !mFocusForTypingActive && mSavedForegroundWindow
+    && IsWindow(mSavedForegroundWindow)) {
+    BringWindowToForegroundRobust(mSavedForegroundWindow);
+    mSavedForegroundWindow = {};
+  }
+}
+
+VDXROVR::fire_and_forget HWNDPageSource::ScheduleSeamlessReturn(
+  uint64_t expectedGen,
+  std::chrono::milliseconds delay) {
+  auto weak = weak_from_this();
+  auto uiThread = mUIThread;
+  co_await winrt::resume_after(delay);
+  auto self = weak.lock();
+  if (!self) {
+    co_return;
+  }
+  co_await uiThread;
+  if (
+    mSeamlessSessionActive && mSeamlessGen == expectedGen
+    && mMouseButtons == 0 && !mFocusForTypingActive) {
+    this->EndSeamlessInteraction();
+  }
+}
+
+void HWNDPageSource::DispatchSeamlessMouseInput(
+  POINT screenPoint,
+  uint32_t downButtons,
+  uint32_t upButtons,
+  int32_t wheelY,
+  int32_t wheelX) {
+  // Clear any lingering WindowCaptureHook spoof state before firing real OS
+  // SendInput so GetKeyState(VK_LBUTTON) and GetCursorPos are never overridden.
+  if (mCaptureWindow && IsWindow(mCaptureWindow)) {
+    PostMessageW(
+      mCaptureWindow,
+      gControlMessage,
+      static_cast<WPARAM>(WindowCaptureControl::WParam::EndInjection),
+      1);
+  }
+  if (mInputWindow && mInputWindow != mCaptureWindow && IsWindow(mInputWindow)) {
+    PostMessageW(
+      mInputWindow,
+      gControlMessage,
+      static_cast<WPARAM>(WindowCaptureControl::WParam::EndInjection),
+      1);
+  }
+
+  LONG absX = 0;
+  LONG absY = 0;
+  ScreenPointToAbsoluteMouse(screenPoint, absX, absY);
+
+  std::vector<INPUT> inputs;
+  inputs.reserve(8);
+  {
+    INPUT move {};
+    move.type = INPUT_MOUSE;
+    move.mi.dx = absX;
+    move.mi.dy = absY;
+    move.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    inputs.push_back(move);
+  }
+
+  auto pushBtn = [&](DWORD flag) {
+    INPUT ev {};
+    ev.type = INPUT_MOUSE;
+    ev.mi.dwFlags = flag;
+    inputs.push_back(ev);
+  };
+  if (downButtons & 1u) {
+    pushBtn(MOUSEEVENTF_LEFTDOWN);
+  }
+  if (upButtons & 1u) {
+    pushBtn(MOUSEEVENTF_LEFTUP);
+  }
+  if (downButtons & 2u) {
+    pushBtn(MOUSEEVENTF_RIGHTDOWN);
+  }
+  if (upButtons & 2u) {
+    pushBtn(MOUSEEVENTF_RIGHTUP);
+  }
+  if (downButtons & 4u) {
+    pushBtn(MOUSEEVENTF_MIDDLEDOWN);
+  }
+  if (upButtons & 4u) {
+    pushBtn(MOUSEEVENTF_MIDDLEUP);
+  }
+  if (wheelY != 0) {
+    INPUT ev {};
+    ev.type = INPUT_MOUSE;
+    ev.mi.dwFlags = MOUSEEVENTF_WHEEL;
+    ev.mi.mouseData = static_cast<DWORD>(wheelY);
+    inputs.push_back(ev);
+  }
+  if (wheelX != 0) {
+    INPUT ev {};
+    ev.type = INPUT_MOUSE;
+    ev.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+    ev.mi.mouseData = static_cast<DWORD>(wheelX);
+    inputs.push_back(ev);
+  }
+
+  if (!inputs.empty()) {
+    SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+  }
+}
+
+void HWNDPageSource::SendHardwareMouseFallback(
+  POINT screenPoint,
+  uint32_t downButtons,
+  uint32_t upButtons,
+  int32_t wheelY,
+  int32_t wheelX) {
+  if (!this->BeginSeamlessInteraction(screenPoint)) {
+    return;
+  }
+  this->DispatchSeamlessMouseInput(screenPoint, downButtons, upButtons, wheelY, wheelX);
+  if (mMouseButtons == 0 && !mFocusForTypingActive) {
+    this->ScheduleSeamlessReturn(mSeamlessGen, std::chrono::milliseconds(450));
+  }
+}
+
+void HWNDPageSource::SendHardwareTextFallback(std::wstring_view text) {
+  if (text.empty() || !mCaptureWindow || !IsWindow(mCaptureWindow)) {
+    return;
+  }
+  this->BeginSeamlessInteraction(std::nullopt);
+
+  std::vector<INPUT> inputs;
+  inputs.reserve(text.size() * 2);
+  for (wchar_t ch: text) {
+    INPUT down {};
+    down.type = INPUT_KEYBOARD;
+    down.ki.wScan = static_cast<WORD>(ch);
+    down.ki.dwFlags = KEYEVENTF_UNICODE;
+    inputs.push_back(down);
+
+    INPUT up = down;
+    up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+    inputs.push_back(up);
+  }
+  if (!inputs.empty()) {
+    SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+  }
+
+  if (!mFocusForTypingActive) {
+    this->ScheduleSeamlessReturn(mSeamlessGen, std::chrono::milliseconds(1200));
+  }
+}
+
+void HWNDPageSource::SendHardwareKeyFallback(
+  uint16_t virtualKey,
+  uint8_t modifiers) {
+  if (!virtualKey || !mCaptureWindow || !IsWindow(mCaptureWindow)) {
+    return;
+  }
+  this->BeginSeamlessInteraction(std::nullopt);
+
+  std::vector<INPUT> inputs;
+  auto pushVk = [&](WORD vk, bool keyUp) {
+    INPUT ev {};
+    ev.type = INPUT_KEYBOARD;
+    ev.ki.wVk = vk;
+    ev.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+    ev.ki.dwFlags = keyUp ? KEYEVENTF_KEYUP : 0;
+    if (
+      vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN
+      || vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT
+      || vk == VK_INSERT || vk == VK_DELETE) {
+      ev.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    inputs.push_back(ev);
+  };
+
+  if (modifiers & 2u) {
+    pushVk(VK_CONTROL, false);
+  }
+  if (modifiers & 4u) {
+    pushVk(VK_MENU, false);
+  }
+  if (modifiers & 1u) {
+    pushVk(VK_SHIFT, false);
+  }
+  pushVk(static_cast<WORD>(virtualKey), false);
+  pushVk(static_cast<WORD>(virtualKey), true);
+  if (modifiers & 1u) {
+    pushVk(VK_SHIFT, true);
+  }
+  if (modifiers & 4u) {
+    pushVk(VK_MENU, true);
+  }
+  if (modifiers & 2u) {
+    pushVk(VK_CONTROL, true);
+  }
+
+  if (!inputs.empty()) {
+    SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+  }
+
+  if (!mFocusForTypingActive) {
+    this->ScheduleSeamlessReturn(mSeamlessGen, std::chrono::milliseconds(1200));
+  }
+}
+
+void HWNDPageSource::SendTextInput(std::string_view utf8Text) {
+  if (utf8Text.empty() || !mCaptureWindow || !IsWindow(mCaptureWindow)) {
+    return;
+  }
+  const int wideLen = MultiByteToWideChar(
+    CP_UTF8, 0, utf8Text.data(), static_cast<int>(utf8Text.size()), nullptr, 0);
+  if (wideLen <= 0) {
+    return;
+  }
+  std::wstring wide(static_cast<size_t>(wideLen), L'\0');
+  MultiByteToWideChar(
+    CP_UTF8,
+    0,
+    utf8Text.data(),
+    static_cast<int>(utf8Text.size()),
+    wide.data(),
+    wideLen);
+
+  // Seamless direct Unicode SendInput works identically to BrowserTab across
+  // Chrome, Discord, Telegram, Electron, UWP, WinUI3, and classic Win32 apps
+  // without requiring the user to toggle Focus manually.
+  this->SendHardwareTextFallback(wide);
+}
+
+void HWNDPageSource::SendKeyInput(uint16_t virtualKey, uint8_t modifiers) {
+  if (!virtualKey || !mCaptureWindow || !IsWindow(mCaptureWindow)) {
+    return;
+  }
+  this->SendHardwareKeyFallback(virtualKey, modifiers);
+}
+
+bool HWNDPageSource::ToggleFocusForTyping() {
+  if (!mCaptureWindow || !IsWindow(mCaptureWindow)) {
+    mFocusForTypingActive = false;
+    return false;
+  }
+  if (!mFocusForTypingActive) {
+    const HWND fg = GetForegroundWindow();
+    if (fg && !this->IsWindowFromCapturedProcess(fg)) {
+      mSavedForegroundWindow = fg;
+    }
+    BringWindowToForegroundRobust(mCaptureWindow);
+    mFocusForTypingActive = true;
+    return true;
+  }
+  mFocusForTypingActive = false;
+  if (mSeamlessSessionActive) {
+    this->EndSeamlessInteraction();
+  } else if (mSavedForegroundWindow && IsWindow(mSavedForegroundWindow)) {
+    BringWindowToForegroundRobust(mSavedForegroundWindow);
+    mSavedForegroundWindow = {};
+  }
+  return false;
+}
+
+bool HWNDPageSource::IsFocusForTypingActive() const noexcept {
+  return mFocusForTypingActive;
 }
 
 void HWNDPageSource::PostCursorEvent(
   KneeboardViewID,
   const CursorEvent& ev,
-  PageID) {
-  if (!mCaptureWindow) {
+  PageID pageID) {
+  if (!mCaptureWindow || !IsWindow(mCaptureWindow)) {
     return;
   }
 
-  // The event point should already be scaled to native content size
-  const auto [target, point] = RecursivelyResolveWindowAndPoint(
-    mInputWindow, {std::lround(ev.mX), std::lround(ev.mY)});
-  if (!target) {
+  if (ev.mTouchState == CursorTouchState::NotNearSurface) {
+    const uint32_t held = mMouseButtons;
+    mMouseButtons = {};
+    mDragUnlocked = false;
+    if (mSeamlessSessionActive) {
+      if (held != 0) {
+        POINT cur {};
+        GetCursorPos(&cur);
+        this->DispatchSeamlessMouseInput(cur, 0u, held, 0, 0);
+      }
+      this->EndSeamlessInteraction();
+    } else if (mLastTargetWindow && IsWindow(mLastTargetWindow)) {
+      if (held & 1u) {
+        PostMessageW(mLastTargetWindow, WM_LBUTTONUP, 0, 0);
+      }
+      if (held & 2u) {
+        PostMessageW(mLastTargetWindow, WM_RBUTTONUP, 0, 0);
+      }
+      if (held & 4u) {
+        PostMessageW(mLastTargetWindow, WM_MBUTTONUP, 0, 0);
+      }
+      PostMessageW(mLastTargetWindow, WM_MOUSELEAVE, 0, 0);
+    }
+    return;
+  }
+
+  // Wake minimized captured window automatically on click, just like a web tab.
+  if (IsIconic(mCaptureWindow)) {
+    if (ev.mButtons != 0) {
+      ShowWindowAsync(mCaptureWindow, SW_RESTORE);
+    }
+    return;
+  }
+
+  const auto prefSize = this->GetPreferredSize(pageID);
+  const PixelSize contentSize = prefSize ? prefSize->mPixelSize : PixelSize {};
+  const auto mappedScreenPt = MapCursorToScreenPoint(
+    mCaptureWindow, mOptions.mCaptureArea, contentSize, ev.mX, ev.mY);
+  if (!mappedScreenPt) {
+    return;
+  }
+  POINT screenPoint = *mappedScreenPt;
+
+  constexpr uint32_t kButtonMask = 1u | 2u | 4u;
+  const uint32_t buttons = ev.mButtons & kButtonMask;
+  const uint32_t down = (buttons & ~mMouseButtons);
+  const uint32_t up = (mMouseButtons & ~buttons);
+  mMouseButtons = buttons;
+
+  // Click-stabilization deadzone: pin small VR hand tremor during a quick
+  // trigger squeeze to the exact press pixel so clicks and double-clicks never
+  // turn into accidental drags, while unlocking immediately for real drags.
+  const auto now = std::chrono::steady_clock::now();
+  if (down & 1u) {
+    mPressAnchorScreenPoint = screenPoint;
+    mPressAnchorAt = now;
+    mDragUnlocked = false;
+  } else if ((buttons & 1u) || (up & 1u)) {
+    if (!mDragUnlocked) {
+      const int dragDeadzone =
+        (std::max)(10, (std::max)(GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) * 2);
+      const auto elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - mPressAnchorAt).count();
+      if (
+        std::abs(screenPoint.x - mPressAnchorScreenPoint.x) >= dragDeadzone
+        || std::abs(screenPoint.y - mPressAnchorScreenPoint.y) >= dragDeadzone
+        || elapsedMs >= 220) {
+        mDragUnlocked = true;
+      } else {
+        screenPoint = mPressAnchorScreenPoint;
+      }
+    }
+  }
+  if ((buttons & 1u) == 0) {
+    mDragUnlocked = false;
+  }
+
+  const bool hasAction =
+    (down != 0) || (up != 0) || (ev.mWheelDeltaY != 0) || (ev.mWheelDeltaX != 0);
+
+  // Seamless web-like direct OS input on click, drag, or wheel:
+  // brings the captured window up, verifies WindowFromPoint belongs to the
+  // captured process (so it can never accidentally click the VR game), and
+  // dispatches real OS SendInput so Chrome, Discord, Electron, Steam, Spotify,
+  // UWP, WinUI3, menus, sliders, and scrollbars all respond on the 1st try!
+  if (hasAction || buttons != 0) {
+    if (this->BeginSeamlessInteraction(screenPoint)) {
+      this->DispatchSeamlessMouseInput(
+        screenPoint, down, up, ev.mWheelDeltaY, ev.mWheelDeltaX);
+      if (buttons == 0 && !mFocusForTypingActive) {
+        this->ScheduleSeamlessReturn(mSeamlessGen, std::chrono::milliseconds(450));
+      }
+      return;
+    }
+  } else if (mSeamlessSessionActive) {
+    const auto idleMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(now - mLastInteractionAt).count();
+    if (!mFocusForTypingActive && idleMs >= 450) {
+      this->EndSeamlessInteraction();
+    } else if (this->IsPointOwnedByCapturedProcess(screenPoint)) {
+      // Keep open dropdowns/hover tooltips alive smoothly during active burst.
+      this->DispatchSeamlessMouseInput(screenPoint, 0u, 0u, 0, 0);
+      return;
+    }
+  }
+
+  // Background hover (or exclusive-topmost fallback when SendInput cannot see
+  // the captured window): route cleanly via hooks without stealing game focus.
+  HWND rootTarget = FindSameProcessPopupAtPoint(mCaptureWindow, screenPoint);
+  if (!rootTarget) {
+    rootTarget = mInputWindow ? mInputWindow : mCaptureWindow;
+  }
+  const auto [target, point] = ResolveWindowAndPoint(rootTarget, screenPoint);
+  if (!target || !IsWindow(target)) {
     return;
   }
 
   InstallWindowHooks(target);
-  // In theory, we might be supposed to use ChildWindowFromPoint()
-  // and MapWindowPoints() - on the other hand, doing that doesn't
-  // seem to fix anything, but breaks Chrome
+  if (mCaptureWindow != target) {
+    InstallWindowHooks(mCaptureWindow);
+  }
+  mLastTargetWindow = target;
 
   WPARAM wParam {};
-  if (ev.mButtons & 1) {
+  if (buttons & 1u) {
     wParam |= MK_LBUTTON;
   }
-  if (ev.mButtons & (1 << 1)) {
+  if (buttons & 2u) {
     wParam |= MK_RBUTTON;
   }
-  LPARAM lParam = MAKELPARAM(point.x, point.y);
+  if (buttons & 4u) {
+    wParam |= MK_MBUTTON;
+  }
+  const LPARAM clientLParam = MAKELPARAM(point.x, point.y);
+  const LPARAM screenLParam = MAKELPARAM(screenPoint.x, screenPoint.y);
 
-  if (ev.mTouchState == CursorTouchState::NotNearSurface) {
-    if (mMouseButtons & 1) {
-      PostMessage(target, WM_LBUTTONUP, wParam, lParam);
+  // Background hover uses lightweight non-blocking PostMessageW so it never
+  // stalls the UI thread or steals focus from the VR game.
+  if (!hasAction && buttons == 0) {
+    if (this->HasActiveHookFor(target)) {
+      PostMessageW(
+        target,
+        gControlMessage,
+        static_cast<WPARAM>(WindowCaptureControl::WParam::StartInjection),
+        reinterpret_cast<LPARAM>(mCaptureWindow));
+      PostMessageW(target, WM_MOUSEMOVE, wParam, clientLParam);
+      PostMessageW(
+        target,
+        gControlMessage,
+        static_cast<WPARAM>(WindowCaptureControl::WParam::EndInjection),
+        0);
     }
-    if (mMouseButtons & (1 << 1)) {
-      PostMessage(target, WM_RBUTTONUP, wParam, lParam);
-    }
-    mMouseButtons = {};
-    PostMessage(target, WM_MOUSELEAVE, 0, 0);
     return;
   }
 
-  SendMessageW(
+  if (!this->HasActiveHookFor(target)) {
+    return;
+  }
+
+  SafeSendMessage(
     target,
     gControlMessage,
     static_cast<WPARAM>(WindowCaptureControl::WParam::StartInjection),
     reinterpret_cast<LPARAM>(mCaptureWindow));
   const scope_exit unhook([=]() {
-    SendMessageW(
+    SafeSendMessage(
       target,
       gControlMessage,
       static_cast<WPARAM>(WindowCaptureControl::WParam::EndInjection),
       0);
   });
 
-  // We only pay attention to buttons (1) and (1 << 1)
-  const auto buttons = ev.mButtons & 3;
-  if (buttons == mMouseButtons) {
-    SendMessageW(target, WM_MOUSEMOVE, wParam, lParam);
+  LRESULT hitTest = HTCLIENT;
+  if (mOptions.mCaptureArea == CaptureArea::FullWindow && target == mCaptureWindow) {
+    hitTest = SafeSendMessage(target, WM_NCHITTEST, 0, screenLParam);
+    if (hitTest == HTNOWHERE || hitTest == HTERROR || hitTest == HTTRANSPARENT) {
+      hitTest = HTCLIENT;
+    }
+  }
+  const bool isNonClient = (hitTest != HTCLIENT);
+
+  if (isNonClient) {
+    SafeSendMessage(
+      target,
+      WM_SETCURSOR,
+      reinterpret_cast<WPARAM>(target),
+      MAKELPARAM(hitTest, WM_NCMOUSEMOVE));
+    SafeSendMessage(target, WM_NCMOUSEMOVE, static_cast<WPARAM>(hitTest), screenLParam);
+  } else {
+    SafeSendMessage(
+      target,
+      WM_SETCURSOR,
+      reinterpret_cast<WPARAM>(target),
+      MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+    SafeSendMessage(target, WM_MOUSEMOVE, wParam, clientLParam);
+  }
+
+  if (ev.mWheelDeltaY != 0) {
+    SafeSendMessage(
+      target,
+      WM_MOUSEWHEEL,
+      MAKEWPARAM(
+        static_cast<uint16_t>(wParam),
+        static_cast<uint16_t>(ev.mWheelDeltaY)),
+      screenLParam);
+  }
+  if (ev.mWheelDeltaX != 0) {
+    SafeSendMessage(
+      target,
+      WM_MOUSEHWHEEL,
+      MAKEWPARAM(
+        static_cast<uint16_t>(wParam),
+        static_cast<uint16_t>(ev.mWheelDeltaX)),
+      screenLParam);
+  }
+
+  if (down == 0 && up == 0) {
     return;
   }
 
-  const auto down = (ev.mButtons & ~mMouseButtons);
-  const auto up = (mMouseButtons & ~ev.mButtons);
-  mMouseButtons = buttons;
+  if (down != 0) {
+    const UINT activatingMsg = (down & 1u)
+      ? (isNonClient ? WM_NCLBUTTONDOWN : WM_LBUTTONDOWN)
+      : (down & 2u)
+        ? (isNonClient ? WM_NCRBUTTONDOWN : WM_RBUTTONDOWN)
+        : (isNonClient ? WM_NCMBUTTONDOWN : WM_MBUTTONDOWN);
+    SafeSendMessage(
+      target,
+      WM_MOUSEACTIVATE,
+      reinterpret_cast<WPARAM>(mCaptureWindow),
+      MAKELPARAM(hitTest, activatingMsg));
+    SafeSendMessage(mCaptureWindow, WM_ACTIVATE, WA_CLICKACTIVE, 0);
+  }
 
-  if (down & 1) {
-    SendMessageW(target, WM_LBUTTONDOWN, wParam, lParam);
+  if (down & 1u) {
+    const auto maxDt = std::chrono::milliseconds(GetDoubleClickTime());
+    const int halfW = (std::max)(2, GetSystemMetrics(SM_CXDOUBLECLK) / 2);
+    const int halfH = (std::max)(2, GetSystemMetrics(SM_CYDOUBLECLK) / 2);
+    const bool isDblClick = (mLastLeftDownWindow == target)
+      && (mLastLeftDownAt.time_since_epoch().count() != 0)
+      && ((now - mLastLeftDownAt) <= maxDt)
+      && (std::abs(screenPoint.x - mLastLeftDownPoint.x) <= halfW)
+      && (std::abs(screenPoint.y - mLastLeftDownPoint.y) <= halfH);
+
+    if (isDblClick) {
+      mLastLeftDownAt = {};
+      mLastLeftDownWindow = {};
+    } else {
+      mLastLeftDownAt = now;
+      mLastLeftDownPoint = screenPoint;
+      mLastLeftDownWindow = target;
+    }
+
+    if (isNonClient) {
+      SafeSendMessage(
+        target,
+        isDblClick ? WM_NCLBUTTONDBLCLK : WM_NCLBUTTONDOWN,
+        static_cast<WPARAM>(hitTest),
+        screenLParam);
+    } else {
+      SafeSendMessage(
+        target,
+        isDblClick ? WM_LBUTTONDBLCLK : WM_LBUTTONDOWN,
+        wParam,
+        clientLParam);
+    }
   }
-  if (up & 1) {
-    SendMessageW(target, WM_LBUTTONUP, wParam, lParam);
+  if (up & 1u) {
+    if (isNonClient) {
+      SafeSendMessage(
+        target, WM_NCLBUTTONUP, static_cast<WPARAM>(hitTest), screenLParam);
+    } else {
+      SafeSendMessage(target, WM_LBUTTONUP, wParam, clientLParam);
+    }
   }
-  if (down & (1 << 1)) {
-    SendMessageW(target, WM_RBUTTONDOWN, wParam, lParam);
+
+  if (down & 2u) {
+    if (isNonClient) {
+      SafeSendMessage(
+        target, WM_NCRBUTTONDOWN, static_cast<WPARAM>(hitTest), screenLParam);
+    } else {
+      SafeSendMessage(target, WM_RBUTTONDOWN, wParam, clientLParam);
+    }
   }
-  if (up & (1 << 1)) {
-    SendMessageW(target, WM_RBUTTONUP, wParam, lParam);
+  if (up & 2u) {
+    if (isNonClient) {
+      SafeSendMessage(
+        target, WM_NCRBUTTONUP, static_cast<WPARAM>(hitTest), screenLParam);
+    } else {
+      SafeSendMessage(target, WM_RBUTTONUP, wParam, clientLParam);
+      SafeSendMessage(
+        target,
+        WM_CONTEXTMENU,
+        reinterpret_cast<WPARAM>(target),
+        screenLParam);
+    }
+  }
+
+  if (down & 4u) {
+    if (isNonClient) {
+      SafeSendMessage(
+        target, WM_NCMBUTTONDOWN, static_cast<WPARAM>(hitTest), screenLParam);
+    } else {
+      SafeSendMessage(target, WM_MBUTTONDOWN, wParam, clientLParam);
+    }
+  }
+  if (up & 4u) {
+    if (isNonClient) {
+      SafeSendMessage(
+        target, WM_NCMBUTTONUP, static_cast<WPARAM>(hitTest), screenLParam);
+    } else {
+      SafeSendMessage(target, WM_MBUTTONUP, wParam, clientLParam);
+    }
   }
 }
 

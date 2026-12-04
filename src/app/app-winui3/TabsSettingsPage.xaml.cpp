@@ -111,22 +111,27 @@ void TabsSettingsPage::CreateAddTabMenu(
   FlyoutPlacementMode placement) {
   MenuFlyout flyout;
   auto tabTypes = flyout.Items();
-#define IT(label, name) \
-  { \
-    MenuFlyoutItem item; \
-    item.Text(to_hstring(label)); \
-    item.Tag(box_value<uint64_t>(TABTYPE_IDX_##name)); \
-    item.Click({this, &TabsSettingsPage::CreateTab}); \
-    auto glyph = name##Tab::GetStaticGlyph(); \
-    if (!glyph.empty()) { \
-      FontIcon fontIcon; \
-      fontIcon.Glyph(winrt::to_hstring(glyph)); \
-      item.Icon(fontIcon); \
-    } \
-    tabTypes.Append(item); \
-  }
-  VDXROVR_TAB_TYPES
-#undef IT
+  const auto appendTabType =
+    [&](const std::string& label, const uint64_t idx, const std::string& glyph) {
+      MenuFlyoutItem item;
+      item.Text(to_hstring(label));
+      item.Tag(box_value<uint64_t>(idx));
+      item.Click({this, &TabsSettingsPage::CreateTab});
+      if (!glyph.empty()) {
+        FontIcon fontIcon;
+        fontIcon.Glyph(winrt::to_hstring(glyph));
+        item.Icon(fontIcon);
+      }
+      tabTypes.Append(item);
+    };
+  appendTabType(
+    _("Window Capture"),
+    TABTYPE_IDX_WindowCapture,
+    WindowCaptureTab::GetStaticGlyph());
+  appendTabType(
+    _("Web Dashboard"),
+    TABTYPE_IDX_Browser,
+    BrowserTab::GetStaticGlyph());
   const auto pluginTabTypes = mKneeboard->GetPluginStore()->GetTabTypes();
   if (!pluginTabTypes.empty()) {
     tabTypes.Append(MenuFlyoutSeparator {});

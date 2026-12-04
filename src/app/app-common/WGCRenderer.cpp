@@ -226,6 +226,9 @@ void WGCRenderer::OnWGCFrame(
   D3D11_TEXTURE2D_DESC surfaceDesc {};
   d3dSurface->GetDesc(&surfaceDesc);
   const auto captureSize = frame.ContentSize();
+  if (captureSize.Width <= 0 || captureSize.Height <= 0) {
+    return;
+  }
 
   const auto swapchainDimensions =
     ((captureSize.Width <= mSwapchainDimensions.mWidth)
@@ -246,7 +249,7 @@ void WGCRenderer::OnWGCFrame(
     mFramePool.Recreate(
       mWinRTD3DDevice,
       this->GetPixelFormat(),
-      2,
+      WGCRenderer::SwapchainLength,
       swapchainDimensions
         .StaticCast<int32_t, winrt::Windows::Graphics::SizeInt32>());
     return;
@@ -293,8 +296,11 @@ void WGCRenderer::OnWGCFrame(
     TraceLoggingValue(captureSize.Width, "Width"),
     TraceLoggingValue(captureSize.Height, "Height"));
 
-  mDXR->mD3D11ImmediateContext->CopySubresourceRegion(
-    mTexture.get(), 0, 0, 0, 0, d3dSurface.get(), 0, nullptr);
+  {
+    std::unique_lock lock(*mDXR);
+    mDXR->mD3D11ImmediateContext->CopySubresourceRegion(
+      mTexture.get(), 0, 0, 0, 0, d3dSurface.get(), 0, nullptr);
+  }
   this->evNeedsRepaintEvent.Emit();
 }
 
@@ -303,9 +309,23 @@ void WGCRenderer::PreVDXROVRFrame() {
     return;
   }
 
-  auto frame = mFramePool.TryGetNextFrame();
-  if (frame) {
-    this->OnWGCFrame(std::move(frame));
+  try {
+    winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame latestFrame {
+      nullptr};
+    for (int i = 0; i < 8; ++i) {
+      auto next = mFramePool.TryGetNextFrame();
+      if (!next) {
+        break;
+      }
+      latestFrame = std::move(next);
+    }
+    if (latestFrame) {
+      this->OnWGCFrame(std::move(latestFrame));
+    }
+  } catch (const winrt::hresult_error& e) {
+    dprint.Warning(
+      "WGCRenderer::PreVDXROVRFrame transient WinRT error: {:#010x}",
+      static_cast<uint32_t>(e.code().value));
   }
 }
 

@@ -46,7 +46,7 @@ class WindowCaptureTab final : public TabBase,
   };
   struct Settings {
     MatchSpecification mSpec {};
-    bool mSendInput = false;
+    bool mSendInput = true;
     HWNDPageSource::Options mCaptureOptions {};
 
     constexpr bool operator==(const Settings&) const noexcept = default;
@@ -92,6 +92,11 @@ class WindowCaptureTab final : public TabBase,
   virtual void PostCursorEvent(KneeboardViewID, const CursorEvent&, PageID)
     override final;
 
+  void SendTextInput(std::string_view utf8Text);
+  void SendKeyInput(uint16_t virtualKey, uint8_t modifiers);
+  bool ToggleFocusForTyping();
+  bool IsFocusForTypingActive() const noexcept;
+
   // **DO NOT** use OrderedEventQueue for this as it has a sleep
   fire_and_forget OnNewWindow(HWND hwnd);
 
@@ -114,7 +119,7 @@ class WindowCaptureTab final : public TabBase,
   audited_ptr<DXResources> mDXR;
   KneeboardState* mKneeboard {nullptr};
   MatchSpecification mSpec;
-  bool mSendInput = false;
+  bool mSendInput = true;
   HWND mHwnd {};
   std::unordered_set<HWND> mPotentialHwnd;
   HWNDPageSource::Options mCaptureOptions {};

@@ -120,6 +120,23 @@ task<void> BrowserTab::SetBackgroundTransparent(bool transparent) {
   this->evSettingsChangedEvent.Emit();
 }
 
+void BrowserTab::SendTextInput(
+  KneeboardViewID view,
+  std::string_view utf8Text) {
+  if (mDelegate) {
+    mDelegate->SendTextInput(view, utf8Text);
+  }
+}
+
+void BrowserTab::SendKeyInput(
+  KneeboardViewID view,
+  uint16_t virtualKey,
+  uint8_t modifiers) {
+  if (mDelegate) {
+    mDelegate->SendKeyInput(view, virtualKey, modifiers);
+  }
+}
+
 VDXROVR_DEFINE_SPARSE_JSON(
   BrowserTab::Settings,
   mURI,

@@ -24,14 +24,20 @@
 #include <VDXROVR/Win32.hpp>
 
 #include <VDXROVR/config.hpp>
+#include <VDXROVR/BrowserTab.hpp>
+#include <VDXROVR/WindowCaptureTab.hpp>
+
 #include <VDXROVR/dprint.hpp>
 #include <VDXROVR/final_release_deleter.hpp>
 #include <VDXROVR/scope_exit.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <numbers>
+#include <regex>
 #include <string>
+#include <unordered_set>
 
 namespace VDXROVR {
 
@@ -648,6 +654,61 @@ task<void> KneeboardState::ProcessAPIEvent(APIEvent ev) noexcept {
     co_await this->NudgeVRView(*parsed);
     co_return;
   }
+  if (ev.name == APIEvent::EVT_SET_VR_MANIPULATED_TRANSFORM) {
+    const auto parsed = ev.TryParsedValue<SetVRManipulatedTransformEvent>();
+    if (!parsed) {
+      dprint(
+        "Ignoring malformed SetVRManipulatedTransform event: {}",
+        parsed.error().what);
+      co_return;
+    }
+    co_await this->SetVRManipulatedTransform(*parsed);
+    co_return;
+  }
+  if (ev.name == APIEvent::EVT_VR_CONTENT_POINTER) {
+    const auto parsed = ev.TryParsedValue<VRContentPointerEvent>();
+    if (!parsed) {
+      dprint(
+        "Ignoring malformed VRContentPointer event: {}",
+        parsed.error().what);
+      co_return;
+    }
+    co_await this->VRContentPointer(*parsed);
+    co_return;
+  }
+  if (ev.name == APIEvent::EVT_VR_WINDOW_INPUT) {
+    const auto parsed = ev.TryParsedValue<VRWindowInputEvent>();
+    if (!parsed) {
+      dprint(
+        "Ignoring malformed VRWindowInput event: {}",
+        parsed.error().what);
+      co_return;
+    }
+    co_await this->HandleVRWindowInput(*parsed);
+    co_return;
+  }
+  if (ev.name == APIEvent::EVT_VR_OVERLAY_MANAGE) {
+    const auto parsed = ev.TryParsedValue<VROverlayManageEvent>();
+    if (!parsed) {
+      dprint(
+        "Ignoring malformed VROverlayManage event: {}",
+        parsed.error().what);
+      co_return;
+    }
+    co_await this->ManageVROverlay(*parsed);
+    co_return;
+  }
+  if (ev.name == APIEvent::EVT_VR_TAB_MENU) {
+    const auto parsed = ev.TryParsedValue<VRTabMenuEvent>();
+    if (!parsed) {
+      dprint(
+        "Ignoring malformed VRTabMenu event: {}",
+        parsed.error().what);
+      co_return;
+    }
+    co_await this->HandleVRTabMenuEvent(*parsed);
+    co_return;
+  }
 
   if (ev.name == APIEvent::EVT_SHOW_VR_VIEW) {
     const auto parsed = ev.TryParsedValue<ShowVRViewEvent>();
@@ -1073,6 +1134,953 @@ task<void> KneeboardState::NudgeVRView(const NudgeVRViewEvent& event) {
 
   view->mVR.SetIndependentSettings(config);
   co_await this->SetViewsSettings(viewsSettings);
+}
+
+task<void> KneeboardState::SetVRManipulatedTransform(
+  const SetVRManipulatedTransformEvent& event) {
+  for (const auto& opt:
+       {event.mX,
+        event.mEyeY,
+        event.mZ,
+        event.mRX,
+        event.mRY,
+        event.mRZ,
+        event.mHeadOffsetX,
+        event.mHeadOffsetY,
+        event.mHeadOffsetZ,
+        event.mHeadPitchDeg,
+        event.mHeadYawDeg,
+        event.mHandOffsetX,
+        event.mHandOffsetY,
+        event.mHandOffsetZ,
+        event.mHandPitchDeg,
+        event.mHandForwardX,
+        event.mHandForwardY,
+        event.mHandForwardZ,
+        event.mMaxWidth,
+        event.mMaxHeight}) {
+    if (opt && !std::isfinite(*opt)) {
+      dprint("SetVRManipulatedTransform: ignoring non-finite value");
+      co_return;
+    }
+  }
+
+  std::shared_ptr<KneeboardView> kneeboard;
+  if (event.mLayerID != 0) {
+    for (const auto& v : mViews) {
+      if (v && v->GetRuntimeID().GetTemporaryValue() == event.mLayerID) {
+        kneeboard = v;
+        break;
+      }
+    }
+  }
+  if (!kneeboard) {
+    if (event.mKneeboard == 0) {
+      kneeboard = GetActiveInGameView();
+    } else if (event.mKneeboard <= mViews.size()) {
+      kneeboard = mViews.at(event.mKneeboard - 1);
+    }
+  }
+
+  const bool isPrimaryView =
+    !kneeboard || mViews.empty() || (kneeboard == mViews.front());
+
+  if (isPrimaryView) {
+    bool vrChanged = false;
+    auto vrSettings = mSettings.mVR;
+    auto& hf = vrSettings.mHeadFollow;
+  if (
+    event.mFollowMode
+    && *event.mFollowMode <= static_cast<uint8_t>(VRFollowMode::RightHand)) {
+    hf.mMode = static_cast<VRFollowMode>(*event.mFollowMode);
+    vrChanged = true;
+  }
+  if (event.mPinToHand) {
+    hf.mPinToHand = *event.mPinToHand;
+    vrChanged = true;
+  }
+  if (event.mPinnedHand) {
+    hf.mPinnedHand = (*event.mPinnedHand == 1u) ? 1u : 0u;
+    vrChanged = true;
+  }
+  if (event.mHeadOffsetX) {
+    hf.mHeadOffsetX = std::clamp(*event.mHeadOffsetX, -0.9f, 0.9f);
+    vrChanged = true;
+  }
+  if (event.mHeadOffsetY) {
+    hf.mHeadOffsetY = std::clamp(*event.mHeadOffsetY, -0.65f, 0.65f);
+    vrChanged = true;
+  }
+  if (event.mHeadOffsetZ) {
+    hf.mHeadOffsetZ = std::clamp(*event.mHeadOffsetZ, -1.35f, -0.20f);
+    vrChanged = true;
+  }
+  if (event.mHeadPitchDeg) {
+    hf.mHeadPitchDeg = std::clamp(*event.mHeadPitchDeg, -65.0f, 65.0f);
+    vrChanged = true;
+  }
+  if (event.mHeadYawDeg) {
+    hf.mHeadYawDeg = std::clamp(*event.mHeadYawDeg, -80.0f, 80.0f);
+    vrChanged = true;
+  }
+  if (event.mHandOffsetX) {
+    hf.mHandOffsetX = std::clamp(*event.mHandOffsetX, -0.65f, 0.65f);
+    vrChanged = true;
+  }
+  if (event.mHandOffsetY) {
+    hf.mHandOffsetY = std::clamp(*event.mHandOffsetY, -0.45f, 0.65f);
+    vrChanged = true;
+  }
+  if (event.mHandOffsetZ) {
+    hf.mHandOffsetZ = std::clamp(*event.mHandOffsetZ, -0.65f, 0.65f);
+    vrChanged = true;
+  }
+  if (event.mHandPitchDeg) {
+    hf.mHandPitchDeg = std::clamp(*event.mHandPitchDeg, -180.0f, 180.0f);
+    vrChanged = true;
+  }
+  if (event.mHandForwardX || event.mHandForwardY || event.mHandForwardZ) {
+    const float fx = event.mHandForwardX.value_or(hf.mHandForwardX);
+    const float fy = event.mHandForwardY.value_or(hf.mHandForwardY);
+    const float fz = event.mHandForwardZ.value_or(hf.mHandForwardZ);
+    const float len = std::hypot(fx, std::hypot(fy, fz));
+    if (len > 1e-4f) {
+      hf.mHandForwardX = fx / len;
+      hf.mHandForwardY = fy / len;
+      hf.mHandForwardZ = fz / len;
+    } else {
+      hf.mHandForwardX = 0.0f;
+      hf.mHandForwardY = 0.0f;
+      hf.mHandForwardZ = 1.0f;
+    }
+    vrChanged = true;
+  }
+    if (vrChanged) {
+      co_await this->SetVRSettings(vrSettings);
+    }
+  }
+
+  if (!kneeboard) {
+    co_return;
+  }
+
+  auto viewsSettings = mSettings.mViews;
+  auto view = std::ranges::find(
+    viewsSettings.mViews, kneeboard->GetPersistentGUID(), &ViewSettings::mGuid);
+  if (
+    view == viewsSettings.mViews.end()
+    || view->mVR.GetType() != ViewVRSettings::Type::Independent) {
+    co_return;
+  }
+
+  auto viewCfg = view->mVR.GetIndependentSettings();
+  bool viewChanged = false;
+  if (event.mX) {
+    viewCfg.mPose.mX = std::clamp(*event.mX, -1.6f, 1.6f);
+    viewChanged = true;
+  }
+  if (event.mEyeY) {
+    viewCfg.mPose.mEyeY = std::clamp(*event.mEyeY, -1.2f, 0.9f);
+    viewChanged = true;
+  }
+  if (event.mZ) {
+    viewCfg.mPose.mZ = std::clamp(*event.mZ, -1.6f, 0.8f);
+    viewChanged = true;
+  }
+  if (event.mRX) {
+    viewCfg.mPose.mRX =
+      std::remainder(*event.mRX, 2 * std::numbers::pi_v<float>);
+    viewChanged = true;
+  }
+  if (event.mRY) {
+    viewCfg.mPose.mRY =
+      std::remainder(*event.mRY, 2 * std::numbers::pi_v<float>);
+    viewChanged = true;
+  }
+  if (event.mRZ) {
+    viewCfg.mPose.mRZ =
+      std::remainder(*event.mRZ, 2 * std::numbers::pi_v<float>);
+    viewChanged = true;
+  }
+  if (event.mMaxWidth) {
+    viewCfg.mMaximumPhysicalSize.mWidth =
+      std::clamp(*event.mMaxWidth, 0.10f, 0.85f);
+    viewChanged = true;
+  }
+  if (event.mMaxHeight) {
+    viewCfg.mMaximumPhysicalSize.mHeight =
+      std::clamp(*event.mMaxHeight, 0.10f, 0.85f);
+    viewChanged = true;
+  }
+  if (viewChanged) {
+    view->mVR.SetIndependentSettings(viewCfg);
+    co_await this->SetViewsSettings(viewsSettings);
+  }
+}
+
+task<void> KneeboardState::VRContentPointer(
+  const VRContentPointerEvent& event) {
+  if (!std::isfinite(event.mU) || !std::isfinite(event.mV)) {
+    co_return;
+  }
+
+  std::shared_ptr<KneeboardView> kneeboard;
+  if (event.mLayerID != 0) {
+    for (const auto& v : mViews) {
+      if (v && v->GetRuntimeID().GetTemporaryValue() == event.mLayerID) {
+        kneeboard = v;
+        break;
+      }
+    }
+  }
+  if (!kneeboard) {
+    if (event.mKneeboard == 0) {
+      kneeboard = GetActiveInGameView();
+    } else if (event.mKneeboard <= mViews.size()) {
+      kneeboard = mViews.at(event.mKneeboard - 1);
+    }
+  }
+  if (!kneeboard) {
+    co_return;
+  }
+
+  CursorEvent ce {};
+  ce.mSource = CursorSource::WindowPointer;
+  if (event.mAction == VRContentPointerEvent::Action::Leave) {
+    ce.mTouchState = CursorTouchState::NotNearSurface;
+    kneeboard->PostCursorEvent(ce);
+    co_return;
+  }
+
+  ce.mTouchState = (event.mButtons != 0u)
+    ? CursorTouchState::TouchingSurface
+    : CursorTouchState::NearSurface;
+  ce.mX = std::clamp(event.mU, 0.0f, 1.0f);
+  ce.mY = std::clamp(event.mV, 0.0f, 1.0f);
+  ce.mPressure = (event.mButtons != 0u) ? 1.0f : 0.0f;
+  ce.mButtons = event.mButtons;
+  ce.mWheelDeltaY = std::clamp(event.mWheelDeltaY, -1200, 1200);
+  ce.mWheelDeltaX = std::clamp(event.mWheelDeltaX, -1200, 1200);
+  kneeboard->PostCursorEvent(ce);
+}
+
+task<void> KneeboardState::HandleVRWindowInput(
+  const VRWindowInputEvent& event) {
+  if (event.mAction == VRWindowInputEvent::Action::SetKeyboardState) {
+    const bool changed =
+      (mVRKeyboardRu != event.mKeyboardRu)
+      || (mVRKeyboardShift != event.mKeyboardShift);
+    mVRKeyboardRu = event.mKeyboardRu;
+    mVRKeyboardShift = event.mKeyboardShift;
+    if (changed) {
+      this->SetRepaintNeeded();
+    }
+    co_return;
+  }
+
+  // Route 3D VR keyboard typing into the Tabs Manager URL bar when "+ Web" mode is active
+  if (mVRTabMenu.mOpen && mVRTabMenu.mMode == 2u) {
+    auto popUtf8Char = [](std::string& str) {
+      while (!str.empty()) {
+        const unsigned char c = static_cast<unsigned char>(str.back());
+        str.pop_back();
+        if ((c & 0xC0u) != 0x80u) {
+          break;
+        }
+      }
+    };
+    if (event.mAction == VRWindowInputEvent::Action::SendText) {
+      if (!event.mText.empty() && mVRTabMenu.mWebUrl.size() < 240u) {
+        mVRTabMenu.mWebUrl += event.mText;
+        this->SetRepaintNeeded();
+      }
+      co_return;
+    }
+    if (event.mAction == VRWindowInputEvent::Action::SendKey) {
+      const uint16_t vk = static_cast<uint16_t>(event.mVirtualKey);
+      const bool ctrl = (event.mModifiers & 0x02u) != 0u;
+      if (vk == VK_BACK) {
+        popUtf8Char(mVRTabMenu.mWebUrl);
+        this->SetRepaintNeeded();
+      } else if (vk == VK_RETURN) {
+        co_await this->CreateVRTabMenuBrowserTab(mVRTabMenu.mWebUrl);
+      } else if (vk == VK_ESCAPE) {
+        mVRTabMenu.mWebUrl = "https://";
+        this->SetRepaintNeeded();
+      } else if (ctrl && vk == 'V') {
+        if (OpenClipboard(nullptr)) {
+          const scope_exit closeCb([]() { CloseClipboard(); });
+          if (HANDLE hData = GetClipboardData(CF_UNICODETEXT)) {
+            if (const wchar_t* wText = static_cast<const wchar_t*>(GlobalLock(hData))) {
+              const scope_exit unlockCb([hData]() { GlobalUnlock(hData); });
+              const int len = WideCharToMultiByte(
+                CP_UTF8, 0, wText, -1, nullptr, 0, nullptr, nullptr);
+              if (len > 1) {
+                std::string utf8(static_cast<size_t>(len - 1), '\0');
+                WideCharToMultiByte(
+                  CP_UTF8, 0, wText, -1, utf8.data(), len - 1, nullptr, nullptr);
+                std::erase_if(utf8, [](char ch) { return ch == '\r' || ch == '\n'; });
+                if (!utf8.empty()) {
+                  if (utf8.find("://") != std::string::npos) {
+                    mVRTabMenu.mWebUrl = utf8.substr(0, 240u);
+                  } else if (mVRTabMenu.mWebUrl.size() < 240u) {
+                    mVRTabMenu.mWebUrl += utf8.substr(0, 240u - mVRTabMenu.mWebUrl.size());
+                  }
+                  this->SetRepaintNeeded();
+                }
+              }
+            }
+          }
+        }
+      }
+      co_return;
+    }
+    co_return;
+  }
+
+  std::shared_ptr<KneeboardView> kneeboard;
+  if (event.mLayerID != 0) {
+    for (const auto& v : mViews) {
+      if (v && v->GetRuntimeID().GetTemporaryValue() == event.mLayerID) {
+        kneeboard = v;
+        break;
+      }
+    }
+  }
+  if (!kneeboard) {
+    if (event.mKneeboard == 0) {
+      kneeboard = GetActiveInGameView();
+    } else if (event.mKneeboard <= mViews.size()) {
+      kneeboard = mViews.at(event.mKneeboard - 1);
+    }
+  }
+  if (!kneeboard) {
+    co_return;
+  }
+
+  const auto currentTab = kneeboard->GetCurrentTab().lock();
+  if (!currentTab) {
+    co_return;
+  }
+
+  if (auto winTab = std::dynamic_pointer_cast<WindowCaptureTab>(currentTab)) {
+    switch (event.mAction) {
+      case VRWindowInputEvent::Action::SendText:
+        winTab->SendTextInput(event.mText);
+        break;
+      case VRWindowInputEvent::Action::SendKey:
+        winTab->SendKeyInput(
+          static_cast<uint16_t>(event.mVirtualKey),
+          static_cast<uint8_t>(event.mModifiers));
+        break;
+      case VRWindowInputEvent::Action::ToggleFocus:
+        mVRKeyboardFocusActive = winTab->ToggleFocusForTyping();
+        this->SetRepaintNeeded();
+        break;
+      default:
+        break;
+    }
+    co_return;
+  }
+
+  if (auto browserTab = std::dynamic_pointer_cast<BrowserTab>(currentTab)) {
+    const auto viewId = kneeboard->GetRuntimeID();
+    switch (event.mAction) {
+      case VRWindowInputEvent::Action::SendText:
+        browserTab->SendTextInput(viewId, event.mText);
+        break;
+      case VRWindowInputEvent::Action::SendKey:
+        browserTab->SendKeyInput(
+          viewId,
+          static_cast<uint16_t>(event.mVirtualKey),
+          static_cast<uint8_t>(event.mModifiers));
+        break;
+      default:
+        break;
+    }
+    co_return;
+  }
+}
+
+task<void> KneeboardState::ManageVROverlay(
+  const VROverlayManageEvent& event) {
+  auto viewsSettings = mSettings.mViews;
+
+  if (event.mAction == VROverlayManageEvent::Action::CloseOverlay) {
+    std::shared_ptr<KneeboardView> targetView;
+    if (event.mLayerID != 0) {
+      for (const auto& v : mViews) {
+        if (v && v->GetRuntimeID().GetTemporaryValue() == event.mLayerID) {
+          targetView = v;
+          break;
+        }
+      }
+    }
+    if (!targetView) {
+      if (event.mKneeboard == 0) {
+        targetView = GetActiveInGameView();
+      } else if (event.mKneeboard <= mViews.size()) {
+        targetView = mViews.at(event.mKneeboard - 1);
+      }
+    }
+    if (!targetView) {
+      co_return;
+    }
+    auto it = std::ranges::find(
+      viewsSettings.mViews,
+      targetView->GetPersistentGUID(),
+      &ViewSettings::mGuid);
+    if (it == viewsSettings.mViews.end()) {
+      co_return;
+    }
+    if (viewsSettings.mViews.size() <= 1) {
+      co_return;
+    }
+    viewsSettings.mViews.erase(it);
+    co_await this->SetViewsSettings(viewsSettings);
+    co_return;
+  }
+
+  // Action::SpawnNextTab: add a new simultaneous VR overlay from created tabs
+  // Keep total overlays <= 6 so content layers + 5 gizmo atlas slots stay safely below MaxViewCount (16)
+  constexpr size_t kMaxSimultaneousVROverlays = 6;
+  if (
+    viewsSettings.mViews.size() >= kMaxSimultaneousVROverlays
+    || viewsSettings.mViews.size() >= MaxViewCount) {
+    dprint(
+      "ManageVROverlay: reached safe simultaneous VR overlay limit ({})",
+      kMaxSimultaneousVROverlays);
+    co_return;
+  }
+  const auto tabs = mTabsList ? mTabsList->GetTabs() : std::vector<std::shared_ptr<ITab>> {};
+  if (tabs.empty()) {
+    co_return;
+  }
+  std::vector<winrt::guid> usedTabIds;
+  for (const auto& v : mViews) {
+    if (v) {
+      if (const auto cur = v->GetCurrentTab().lock()) {
+        usedTabIds.push_back(cur->GetPersistentID());
+      }
+    }
+  }
+  std::shared_ptr<ITab> chosenTab;
+  for (const auto& t : tabs) {
+    if (std::ranges::find(usedTabIds, t->GetPersistentID()) == usedTabIds.end()) {
+      chosenTab = t;
+      break;
+    }
+  }
+  if (!chosenTab) {
+    chosenTab = tabs.at(viewsSettings.mViews.size() % tabs.size());
+  }
+
+  IndependentViewVRSettings indCfg {};
+  if (!viewsSettings.mViews.empty()) {
+    const auto& refView = viewsSettings.mViews.front();
+    if (refView.mVR.GetType() == ViewVRSettings::Type::Independent) {
+      indCfg = refView.mVR.GetIndependentSettings();
+    }
+  }
+  const size_t slotIdx = viewsSettings.mViews.size();
+  static constexpr std::array<std::pair<float, float>, 6> kStaggerOffsets {{
+    {0.00f, 0.00f},
+    {0.34f, -0.22f},
+    {-0.34f, 0.22f},
+    {0.64f, -0.38f},
+    {-0.64f, 0.38f},
+    {0.00f, 0.00f},
+  }};
+  const auto [dx, dry] = kStaggerOffsets.at(slotIdx % kStaggerOffsets.size());
+  if (
+    event.mSpawnX && event.mSpawnEyeY && event.mSpawnZ
+    && std::isfinite(*event.mSpawnX) && std::isfinite(*event.mSpawnEyeY)
+    && std::isfinite(*event.mSpawnZ)) {
+    indCfg.mPose.mX = std::clamp(*event.mSpawnX, -1.5f, 1.5f);
+    indCfg.mPose.mEyeY = std::clamp(*event.mSpawnEyeY, -1.1f, 0.8f);
+    indCfg.mPose.mZ = std::clamp(*event.mSpawnZ, -1.5f, 0.6f);
+    if (event.mSpawnRX && std::isfinite(*event.mSpawnRX)) {
+      indCfg.mPose.mRX = *event.mSpawnRX;
+    }
+    if (event.mSpawnRY && std::isfinite(*event.mSpawnRY)) {
+      indCfg.mPose.mRY = *event.mSpawnRY;
+    }
+    if (event.mSpawnRZ && std::isfinite(*event.mSpawnRZ)) {
+      indCfg.mPose.mRZ = *event.mSpawnRZ;
+    }
+  } else {
+    indCfg.mPose.mX = std::clamp(indCfg.mPose.mX + dx, -1.5f, 1.5f);
+    indCfg.mPose.mRY = indCfg.mPose.mRY + dry;
+  }
+
+  ViewSettings nextView {};
+  nextView.mName = std::format(
+    "{} #{}", chosenTab->GetTitle(), viewsSettings.mViews.size() + 1);
+  nextView.mDefaultTabID = chosenTab->GetPersistentID();
+  nextView.mVR = ViewVRSettings::Independent(indCfg);
+  nextView.mVR.mEnabled = true;
+  viewsSettings.mViews.push_back(std::move(nextView));
+  co_await this->SetViewsSettings(viewsSettings);
+}
+
+task<void> KneeboardState::SpawnNewVROverlayWithTab(
+  std::shared_ptr<ITab> chosenTab,
+  const std::optional<VRPose>& spawnPose) {
+  if (!chosenTab) {
+    co_return;
+  }
+  auto viewsSettings = mSettings.mViews;
+  // Keep total overlays <= 6 so content layers + 5 gizmo atlas slots stay safely below MaxViewCount (16)
+  constexpr size_t kMaxSimultaneousVROverlays = 6;
+  if (
+    viewsSettings.mViews.size() >= kMaxSimultaneousVROverlays
+    || viewsSettings.mViews.size() >= MaxViewCount) {
+    dprint(
+      "SpawnNewVROverlayWithTab: reached safe simultaneous VR overlay limit ({})",
+      kMaxSimultaneousVROverlays);
+    co_return;
+  }
+
+  IndependentViewVRSettings indCfg {};
+  if (!viewsSettings.mViews.empty()) {
+    const auto& refView = viewsSettings.mViews.front();
+    if (refView.mVR.GetType() == ViewVRSettings::Type::Independent) {
+      indCfg = refView.mVR.GetIndependentSettings();
+    }
+  }
+  const size_t slotIdx = viewsSettings.mViews.size();
+  static constexpr std::array<std::pair<float, float>, 6> kStaggerOffsets {{
+    {0.00f, 0.00f},
+    {0.34f, -0.22f},
+    {-0.34f, 0.22f},
+    {0.64f, -0.38f},
+    {-0.64f, 0.38f},
+    {0.00f, 0.00f},
+  }};
+  const auto [dx, dry] = kStaggerOffsets.at(slotIdx % kStaggerOffsets.size());
+  if (spawnPose) {
+    indCfg.mPose = *spawnPose;
+  } else {
+    indCfg.mPose.mX = std::clamp(indCfg.mPose.mX + dx, -1.5f, 1.5f);
+    indCfg.mPose.mRY = indCfg.mPose.mRY + dry;
+  }
+
+  ViewSettings nextView {};
+  nextView.mName = std::format(
+    "{} #{}", chosenTab->GetTitle(), viewsSettings.mViews.size() + 1);
+  nextView.mDefaultTabID = chosenTab->GetPersistentID();
+  nextView.mVR = ViewVRSettings::Independent(indCfg);
+  nextView.mVR.mEnabled = true;
+  viewsSettings.mViews.push_back(std::move(nextView));
+  co_await this->SetViewsSettings(viewsSettings);
+}
+
+void KneeboardState::RefreshVRTabMenuWindows() {
+  mVRTabMenu.mCachedWindows.clear();
+  const auto windows = WindowCaptureTab::GetTopLevelWindows();
+  mVRTabMenu.mCachedWindows.reserve(windows.size());
+  for (const auto& [hwnd, spec] : windows) {
+    if (!hwnd || hwnd == mHwnd || spec.mTitle.empty()) {
+      continue;
+    }
+    VRTabMenuWindowEntry entry {};
+    entry.mHwnd = hwnd;
+    entry.mTitle = spec.mTitle;
+    entry.mWindowClass = spec.mWindowClass;
+    entry.mExecutablePathPattern = spec.mExecutablePathPattern;
+    entry.mExecutableLastSeenPath = spec.mExecutableLastSeenPath;
+    entry.mExeName = spec.mExecutableLastSeenPath.filename().string();
+    if (entry.mExeName.empty()) {
+      entry.mExeName = "window";
+    }
+    mVRTabMenu.mCachedWindows.push_back(std::move(entry));
+  }
+  const auto toLower = [](std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (const unsigned char c : s) {
+      out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+  };
+  std::ranges::sort(
+    mVRTabMenu.mCachedWindows,
+    [&](const VRTabMenuWindowEntry& a, const VRTabMenuWindowEntry& b) {
+      const auto aExe = toLower(a.mExeName);
+      const auto bExe = toLower(b.mExeName);
+      if (aExe != bExe) {
+        return aExe < bExe;
+      }
+      return toLower(a.mTitle) < toLower(b.mTitle);
+    });
+}
+
+task<void> KneeboardState::CreateVRTabMenuBrowserTab(std::string url) {
+  while (!url.empty() && std::isspace(static_cast<unsigned char>(url.front()))) {
+    url.erase(url.begin());
+  }
+  while (!url.empty() && std::isspace(static_cast<unsigned char>(url.back()))) {
+    url.pop_back();
+  }
+  if (url.empty() || url == "https://" || url == "http://") {
+    co_return;
+  }
+  if (url.find("://") == std::string::npos) {
+    url = "https://" + url;
+  }
+  if (!mTabsList) {
+    co_return;
+  }
+  BrowserTab::Settings settings {};
+  settings.mURI = url;
+  auto newTab = co_await BrowserTab::Create(
+    mDXResources, this, random_guid(), {}, settings);
+  if (!newTab) {
+    co_return;
+  }
+  const auto existingTabs = mTabsList->GetTabs();
+  co_await mTabsList->InsertTab(existingTabs.size(), newTab);
+
+  if (mVRTabMenu.mForNewWindow) {
+    const auto spawnPose = mVRTabMenu.mPendingSpawnPose;
+    mVRTabMenu.mOpen = false;
+    mVRTabMenu.mForNewWindow = false;
+    mVRTabMenu.mMode = 0;
+    mVRTabMenu.mPage = 0;
+    mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+    mVRTabMenu.mPendingSpawnPose = std::nullopt;
+    mVRTabMenu.mWebUrl = "https://";
+    co_await this->SpawnNewVROverlayWithTab(newTab, spawnPose);
+    this->SetRepaintNeeded();
+    co_return;
+  }
+
+  std::shared_ptr<KneeboardView> targetView;
+  if (mVRTabMenu.mTargetLayerID != 0) {
+    for (const auto& v : mViews) {
+      if (v && v->GetRuntimeID().GetTemporaryValue() == mVRTabMenu.mTargetLayerID) {
+        targetView = v;
+        break;
+      }
+    }
+  }
+  if (!targetView) {
+    if (mVRTabMenu.mTargetKneeboard == 0) {
+      targetView = GetActiveInGameView();
+    } else if (mVRTabMenu.mTargetKneeboard <= mViews.size()) {
+      targetView = mViews.at(mVRTabMenu.mTargetKneeboard - 1);
+    }
+  }
+  if (targetView) {
+    targetView->SetCurrentTabByRuntimeID(newTab->GetRuntimeID());
+  }
+  mVRTabMenu.mMode = 0;
+  mVRTabMenu.mPage = 0;
+  mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+  mVRTabMenu.mWebUrl = "https://";
+  this->SetRepaintNeeded();
+}
+
+task<void> KneeboardState::HandleVRTabMenuEvent(const VRTabMenuEvent& event) {
+  if (
+    event.mAction == VRTabMenuEvent::Action::Open
+    || event.mAction == VRTabMenuEvent::Action::OpenForNewWindow) {
+    mVRTabMenu.mOpen = true;
+    mVRTabMenu.mForNewWindow =
+      (event.mAction == VRTabMenuEvent::Action::OpenForNewWindow);
+    mVRTabMenu.mMode = 0;
+    mVRTabMenu.mTargetKneeboard = event.mKneeboard;
+    mVRTabMenu.mTargetLayerID = event.mLayerID;
+    mVRTabMenu.mPage = 0;
+    mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+    mVRTabMenu.mPendingSpawnPose = std::nullopt;
+    if (
+      mVRTabMenu.mForNewWindow
+      && event.mSpawnX && event.mSpawnEyeY && event.mSpawnZ
+      && std::isfinite(*event.mSpawnX) && std::isfinite(*event.mSpawnEyeY)
+      && std::isfinite(*event.mSpawnZ)) {
+      VRPose p {};
+      p.mX = std::clamp(*event.mSpawnX, -1.5f, 1.5f);
+      p.mEyeY = std::clamp(*event.mSpawnEyeY, -1.1f, 0.8f);
+      p.mZ = std::clamp(*event.mSpawnZ, -1.5f, 0.6f);
+      if (event.mSpawnRX && std::isfinite(*event.mSpawnRX)) {
+        p.mRX = *event.mSpawnRX;
+      }
+      if (event.mSpawnRY && std::isfinite(*event.mSpawnRY)) {
+        p.mRY = *event.mSpawnRY;
+      }
+      if (event.mSpawnRZ && std::isfinite(*event.mSpawnRZ)) {
+        p.mRZ = *event.mSpawnRZ;
+      }
+      mVRTabMenu.mPendingSpawnPose = p;
+    }
+    this->SetRepaintNeeded();
+    co_return;
+  }
+  if (event.mAction == VRTabMenuEvent::Action::Close) {
+    mVRTabMenu.mOpen = false;
+    mVRTabMenu.mForNewWindow = false;
+    mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+    mVRTabMenu.mPendingSpawnPose = std::nullopt;
+    this->SetRepaintNeeded();
+    co_return;
+  }
+
+  // Action::Click
+  if (event.mLayerID != 0) {
+    mVRTabMenu.mTargetLayerID = event.mLayerID;
+  }
+  if (event.mKneeboard != 0) {
+    mVRTabMenu.mTargetKneeboard = event.mKneeboard;
+  }
+  const float u = std::clamp(event.mU, 0.0f, 1.0f);
+  const float v = std::clamp(event.mV, 0.0f, 1.0f);
+
+  auto resolveTargetView = [this]() -> std::shared_ptr<KneeboardView> {
+    if (mVRTabMenu.mTargetLayerID != 0) {
+      for (const auto& view : mViews) {
+        if (view && view->GetRuntimeID().GetTemporaryValue() == mVRTabMenu.mTargetLayerID) {
+          return view;
+        }
+      }
+    }
+    if (mVRTabMenu.mTargetKneeboard == 0) {
+      return GetActiveInGameView();
+    }
+    if (mVRTabMenu.mTargetKneeboard <= mViews.size()) {
+      return mViews.at(mVRTabMenu.mTargetKneeboard - 1);
+    }
+    return GetActiveInGameView();
+  };
+
+  // Header bar [v: 0.02..0.16]
+  if (v >= 0.02f && v <= 0.16f) {
+    if (u >= 0.02f && u <= 0.28f) {
+      mVRTabMenu.mMode = 0;
+      mVRTabMenu.mPage = 0;
+      mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+      this->SetRepaintNeeded();
+      co_return;
+    }
+    if (u >= 0.295f && u <= 0.565f) {
+      mVRTabMenu.mMode = 1;
+      mVRTabMenu.mPage = 0;
+      mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+      this->RefreshVRTabMenuWindows();
+      this->SetRepaintNeeded();
+      co_return;
+    }
+    if (u >= 0.58f && u <= 0.84f) {
+      mVRTabMenu.mMode = 2;
+      mVRTabMenu.mPage = 0;
+      mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+      this->SetRepaintNeeded();
+      co_return;
+    }
+    if (u >= 0.86f && u <= 0.98f) {
+      mVRTabMenu.mOpen = false;
+      mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+      this->SetRepaintNeeded();
+      co_return;
+    }
+    co_return;
+  }
+
+  constexpr size_t kRowsPerPage = 5;
+
+  // Mode 0: My Tabs (select or 2-tap delete)
+  if (mVRTabMenu.mMode == 0u) {
+    const auto tabs = mTabsList ? mTabsList->GetTabs() : std::vector<std::shared_ptr<ITab>> {};
+    const size_t totalPages = (std::max)(size_t {1}, (tabs.size() + kRowsPerPage - 1) / kRowsPerPage);
+    if (mVRTabMenu.mPage >= totalPages) {
+      mVRTabMenu.mPage = totalPages - 1;
+    }
+    for (size_t r = 0; r < kRowsPerPage; ++r) {
+      const float rv0 = 0.19f + static_cast<float>(r) * 0.13f;
+      const float rv1 = rv0 + 0.114f;
+      if (v >= rv0 && v <= rv1) {
+        const size_t idx = mVRTabMenu.mPage * kRowsPerPage + r;
+        if (idx >= tabs.size()) {
+          co_return;
+        }
+        if (u >= 0.02f && u <= 0.835f) {
+          mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+          if (mVRTabMenu.mForNewWindow) {
+            const auto spawnPose = mVRTabMenu.mPendingSpawnPose;
+            mVRTabMenu.mOpen = false;
+            mVRTabMenu.mForNewWindow = false;
+            mVRTabMenu.mMode = 0;
+            mVRTabMenu.mPage = 0;
+            mVRTabMenu.mPendingSpawnPose = std::nullopt;
+            co_await this->SpawnNewVROverlayWithTab(tabs.at(idx), spawnPose);
+          } else if (auto targetView = resolveTargetView()) {
+            targetView->SetCurrentTabByRuntimeID(tabs.at(idx)->GetRuntimeID());
+          }
+          this->SetRepaintNeeded();
+          co_return;
+        }
+        if (u >= 0.85f && u <= 0.98f) {
+          if (tabs.size() <= 1 || !mTabsList) {
+            mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+            this->SetRepaintNeeded();
+            co_return;
+          }
+          if (mVRTabMenu.mPendingDeleteTabIndex && *mVRTabMenu.mPendingDeleteTabIndex == idx) {
+            mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+            co_await mTabsList->RemoveTab(idx);
+            const auto afterTabs = mTabsList->GetTabs();
+            const size_t afterPages = (std::max)(size_t {1}, (afterTabs.size() + kRowsPerPage - 1) / kRowsPerPage);
+            if (mVRTabMenu.mPage >= afterPages) {
+              mVRTabMenu.mPage = afterPages - 1;
+            }
+          } else {
+            mVRTabMenu.mPendingDeleteTabIndex = idx;
+          }
+          this->SetRepaintNeeded();
+          co_return;
+        }
+        co_return;
+      }
+    }
+    if (v >= 0.86f && v <= 0.97f) {
+      if (u >= 0.02f && u <= 0.24f && mVRTabMenu.mPage > 0) {
+        --mVRTabMenu.mPage;
+        mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+        this->SetRepaintNeeded();
+      } else if (u >= 0.76f && u <= 0.98f && (mVRTabMenu.mPage + 1) < totalPages) {
+        ++mVRTabMenu.mPage;
+        mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+        this->SetRepaintNeeded();
+      }
+    }
+    co_return;
+  }
+
+  // Mode 1: + Window (create interactive WindowCaptureTab from live desktop windows)
+  if (mVRTabMenu.mMode == 1u) {
+    const size_t totalPages = (std::max)(
+      size_t {1}, (mVRTabMenu.mCachedWindows.size() + kRowsPerPage - 1) / kRowsPerPage);
+    if (mVRTabMenu.mPage >= totalPages) {
+      mVRTabMenu.mPage = totalPages - 1;
+    }
+    for (size_t r = 0; r < kRowsPerPage; ++r) {
+      const float rv0 = 0.19f + static_cast<float>(r) * 0.13f;
+      const float rv1 = rv0 + 0.114f;
+      if (v >= rv0 && v <= rv1 && u >= 0.02f && u <= 0.98f) {
+        const size_t idx = mVRTabMenu.mPage * kRowsPerPage + r;
+        if (idx >= mVRTabMenu.mCachedWindows.size() || !mTabsList) {
+          co_return;
+        }
+        const auto entry = mVRTabMenu.mCachedWindows.at(idx);
+        WindowCaptureTab::WindowSpecification baseSpec {};
+        if (const auto liveSpec = WindowCaptureTab::GetWindowSpecification(entry.mHwnd)) {
+          baseSpec = *liveSpec;
+        } else {
+          baseSpec.mExecutablePathPattern = entry.mExecutablePathPattern;
+          baseSpec.mExecutableLastSeenPath = entry.mExecutableLastSeenPath;
+          baseSpec.mWindowClass = entry.mWindowClass;
+          baseSpec.mTitle = entry.mTitle;
+        }
+        WindowCaptureTab::MatchSpecification matchSpec {baseSpec};
+        if (
+          baseSpec.mWindowClass.starts_with("HwndWrapper[")
+          || baseSpec.mWindowClass.starts_with("WindowsForms")) {
+          matchSpec.mMatchWindowClass = false;
+          matchSpec.mMatchTitle =
+            WindowCaptureTab::MatchSpecification::TitleMatchKind::Exact;
+        }
+        static const std::unordered_set<std::string_view> kAlwaysMatchTitle {
+          "RacelabApps.exe",
+          "iOverlay.exe",
+        };
+        if (kAlwaysMatchTitle.contains(
+              baseSpec.mExecutableLastSeenPath.filename().string())) {
+          matchSpec.mMatchTitle =
+            WindowCaptureTab::MatchSpecification::TitleMatchKind::Exact;
+        }
+        if (baseSpec.mWindowClass == "Chrome_WidgetWin_1") {
+          matchSpec.mExecutablePathPattern = std::regex_replace(
+            matchSpec.mExecutablePathPattern,
+            std::regex {"\\\\app-\\d+\\.\\d+\\.\\d+\\\\([^/]+\\.exe)$"},
+            "\\\\app-*\\\\\\1",
+            std::regex_constants::format_sed);
+        }
+        auto newTab = WindowCaptureTab::Create(mDXResources, this, matchSpec);
+        if (newTab) {
+          const auto existingTabs = mTabsList->GetTabs();
+          co_await mTabsList->InsertTab(existingTabs.size(), newTab);
+          if (mVRTabMenu.mForNewWindow) {
+            const auto spawnPose = mVRTabMenu.mPendingSpawnPose;
+            mVRTabMenu.mOpen = false;
+            mVRTabMenu.mForNewWindow = false;
+            mVRTabMenu.mMode = 0;
+            mVRTabMenu.mPage = 0;
+            mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+            mVRTabMenu.mPendingSpawnPose = std::nullopt;
+            co_await this->SpawnNewVROverlayWithTab(newTab, spawnPose);
+          } else {
+            if (auto targetView = resolveTargetView()) {
+              targetView->SetCurrentTabByRuntimeID(newTab->GetRuntimeID());
+            }
+            mVRTabMenu.mMode = 0;
+            mVRTabMenu.mPage = 0;
+            mVRTabMenu.mPendingDeleteTabIndex = std::nullopt;
+          }
+          this->SetRepaintNeeded();
+        }
+        co_return;
+      }
+    }
+    if (v >= 0.86f && v <= 0.97f) {
+      if (u >= 0.02f && u <= 0.24f && mVRTabMenu.mPage > 0) {
+        --mVRTabMenu.mPage;
+        this->SetRepaintNeeded();
+      } else if (u >= 0.26f && u <= 0.52f) {
+        this->RefreshVRTabMenuWindows();
+        mVRTabMenu.mPage = 0;
+        this->SetRepaintNeeded();
+      } else if (u >= 0.76f && u <= 0.98f && (mVRTabMenu.mPage + 1) < totalPages) {
+        ++mVRTabMenu.mPage;
+        this->SetRepaintNeeded();
+      }
+    }
+    co_return;
+  }
+
+  // Mode 2: + Web (URL bar + Go+ + 6 one-click web presets)
+  if (v >= 0.20f && v <= 0.35f) {
+    if (u >= 0.86f && u <= 0.98f) {
+      co_await this->CreateVRTabMenuBrowserTab(mVRTabMenu.mWebUrl);
+    }
+    co_return;
+  }
+  static constexpr std::array<std::pair<float, float>, 2> kPresetRows {{
+    {0.40f, 0.64f},
+    {0.68f, 0.92f},
+  }};
+  static constexpr std::array<std::pair<float, float>, 3> kPresetCols {{
+    {0.02f, 0.325f},
+    {0.345f, 0.655f},
+    {0.675f, 0.98f},
+  }};
+  static constexpr std::array<const char*, 6> kPresetUrls {{
+    "https://www.google.com",
+    "https://www.youtube.com",
+    "https://www.twitch.tv",
+    "https://discord.com/app",
+    "https://web.telegram.org",
+    "https://en.wikipedia.org",
+  }};
+  for (size_t r = 0; r < kPresetRows.size(); ++r) {
+    if (v >= kPresetRows[r].first && v <= kPresetRows[r].second) {
+      for (size_t c = 0; c < kPresetCols.size(); ++c) {
+        if (u >= kPresetCols[c].first && u <= kPresetCols[c].second) {
+          co_await this->CreateVRTabMenuBrowserTab(kPresetUrls[r * 3 + c]);
+          co_return;
+        }
+      }
+    }
+  }
 }
 
 task<void> KneeboardState::ChangeVRViewVisibility(

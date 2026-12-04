@@ -106,6 +106,8 @@ class ChromiumPageSource::Client final : public CefClient,
 
   void PostCustomAction(std::string_view actionID, const nlohmann::json& arg);
   void PostCursorEvent(const CursorEvent& ev);
+  void SendTextInput(std::string_view utf8Text);
+  void SendKeyInput(uint16_t virtualKey, uint8_t modifiers);
 
   PageID GetCurrentPage() const;
   void SetCurrentPage(PageID, const PixelSize&);
@@ -133,6 +135,9 @@ class ChromiumPageSource::Client final : public CefClient,
   CursorEventsMode mCursorEventsMode {CursorEventsMode::MouseEmulation};
   bool mIsHovered = false;
   uint32_t mCursorButtons = 0;
+  std::chrono::steady_clock::time_point mLastLeftClickAt {};
+  int mLastLeftClickX = 0;
+  int mLastLeftClickY = 0;
   std::chrono::steady_clock::time_point mLastCursorEventAt;
 
   std::vector<ExperimentalFeature> mEnabledExperimentalFeatures;

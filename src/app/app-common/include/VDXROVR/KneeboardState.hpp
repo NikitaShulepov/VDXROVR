@@ -25,9 +25,12 @@
 
 #include <winrt/Windows.Foundation.h>
 
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <queue>
 #include <shared_mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -135,6 +138,34 @@ class KneeboardState final
   void SetRepaintNeeded();
   void Repainted();
 
+  bool IsVRKeyboardRu() const noexcept { return mVRKeyboardRu; }
+  bool IsVRKeyboardShift() const noexcept { return mVRKeyboardShift; }
+  bool IsVRKeyboardFocusActive() const noexcept { return mVRKeyboardFocusActive; }
+
+  struct VRTabMenuWindowEntry {
+    HWND mHwnd {};
+    std::string mExeName;
+    std::string mTitle;
+    std::string mWindowClass;
+    std::string mExecutablePathPattern;
+    std::filesystem::path mExecutableLastSeenPath;
+  };
+  struct VRTabMenuState {
+    bool mOpen {false};
+    bool mForNewWindow {false};
+    uint8_t mMode {0}; // 0 = MyTabs, 1 = AddWindow, 2 = AddWeb
+    uint8_t mTargetKneeboard {0};
+    uint64_t mTargetLayerID {0};
+    size_t mPage {0};
+    std::optional<size_t> mPendingDeleteTabIndex;
+    std::string mWebUrl {"https://"};
+    std::optional<VRPose> mPendingSpawnPose {};
+    std::vector<VRTabMenuWindowEntry> mCachedWindows;
+  };
+  const VRTabMenuState& GetVRTabMenuState() const noexcept {
+    return mVRTabMenu;
+  }
+
   /** Implement `Lockable`; use `std::unique_lock`.
    *
    * This:
@@ -211,7 +242,14 @@ class KneeboardState final
   void OnAPIEvent(APIEvent) noexcept;
   task<void> ProcessAPIEvent(APIEvent) noexcept;
   task<void> NudgeVRView(const NudgeVRViewEvent&);
+  task<void> SetVRManipulatedTransform(const SetVRManipulatedTransformEvent&);
+  task<void> VRContentPointer(const VRContentPointerEvent&);
+  task<void> HandleVRWindowInput(const VRWindowInputEvent&);
   task<void> ChangeVRViewVisibility(uint8_t kneeboard, UserAction);
+
+  bool mVRKeyboardRu {false};
+  bool mVRKeyboardShift {false};
+  bool mVRKeyboardFocusActive {false};
   task<bool> ShowAllViewsIfAllHidden();
 
   /// The active in-game view, even if it is hidden in VR
@@ -222,6 +260,14 @@ class KneeboardState final
   [[nodiscard]]
   bool EnsureActiveInGameViewIsVisible();
   task<void> SetVRViewOpacity(const SetVRViewOpacityEvent&);
+  task<void> ManageVROverlay(const VROverlayManageEvent&);
+  task<void> SpawnNewVROverlayWithTab(
+    std::shared_ptr<ITab> chosenTab,
+    const std::optional<VRPose>& spawnPose);
+  VRTabMenuState mVRTabMenu {};
+  void RefreshVRTabMenuWindows();
+  task<void> CreateVRTabMenuBrowserTab(std::string url);
+  task<void> HandleVRTabMenuEvent(const VRTabMenuEvent&);
 
   void BeforeFrame();
   void AfterFrame(FramePostEventKind);

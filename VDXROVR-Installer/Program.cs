@@ -199,9 +199,19 @@ ManagedProject CreateProject(DirectoryInfo inputRoot)
                 new Dir("utilities",
                     new Files("utilities/*.exe",
                         f => hardLinks.All(l => Path.Combine(inputRoot.FullName, l.Link) != f))),
+                new Dir("obs-plugin",
+                    new Files("obs-plugin/*.*"),
+                    new Dir("bin",
+                        new Dir("64bit", new Files("obs-plugin/bin/64bit/*.dll")))),
                 new Dir("include", new Files("include/*.*")),
                 new Dir("scripts", new Files("scripts/*.*")),
                 new Files(installerResources, @"installer/*.*")),
+            new Dir(@"%CommonAppDataFolder%\obs-studio\plugins\VDXROVR-OBS-Mirror",
+                new Dir("bin",
+                    new Dir("64bit",
+                        new File(new Id("ObsPluginProgramDataDll"), "obs-plugin/bin/64bit/VDXROVR-OBS-Mirror.dll"))),
+                new Dir("data",
+                    new File(new Id("ObsPluginProgramDataReadme"), "obs-plugin/README.txt"))),
             new Binary(GetMsixRemovalToolId(), "installer/remove-vdxrovr-msix.exe"));
     project.AddProperty(new Property("VDXROVR_HARDLINKS", hardLinks.Select(l => l.ToString()).JoinBy(",")));
     project.SourceBaseDir = inputRoot.FullName;

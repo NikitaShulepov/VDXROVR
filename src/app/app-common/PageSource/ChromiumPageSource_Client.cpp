@@ -20,6 +20,8 @@
 #include <include/cef_parser.h>
 #include <include/wrapper/cef_stream_resource_handler.h>
 
+#include <cmath>
+
 using felly::numeric_cast;
 
 namespace VDXROVR {
@@ -191,7 +193,7 @@ ChromiumPageSource::Client::~Client() {
   if (mBrowser) {
     mBrowser->GetHost()->CloseBrowser(/* force = */ true);
   }
-  WaitForSingleObject(mShutdownEvent.get(), INFINITE);
+  WaitForSingleObject(mShutdownEvent.get(), 2000);
 }
 
 void ChromiumPageSource::Client::OnBeforeClose(CefRefPtr<CefBrowser> browser) {
@@ -231,8 +233,10 @@ void ChromiumPageSource::Client::OnRenderProcessTerminated(
     std::to_underlying(status),
     error_code,
     reinterpret_cast<const wchar_t*>(err));
-  std::ignore = std::tuple {browser, status, error_code, err};
-  __debugbreak();
+  std::ignore = std::tuple {status, error_code, err};
+  if (browser) {
+    browser->ReloadIgnoreCache();
+  }
   CefRequestHandler::OnRenderProcessTerminated(
     browser, status, error_code, error_string);
 }
@@ -471,15 +475,21 @@ void ChromiumPageSource::Client::PostCursorEvent(const CursorEvent& ev) {
 
   constexpr uint32_t LeftButton = (1 << 0);
   constexpr uint32_t RightButton = (1 << 1);
+  constexpr uint32_t MiddleButton = (1 << 2);
 
-  // We only pay attention to buttons 1 and 2
-  const auto newButtons = ev.mButtons & (LeftButton | RightButton);
+  const auto newButtons = ev.mButtons & (LeftButton | RightButton | MiddleButton);
 
   if (newButtons & LeftButton) {
     cme.modifiers |= EVENTFLAG_LEFT_MOUSE_BUTTON;
   }
   if (newButtons & RightButton) {
     cme.modifiers |= EVENTFLAG_RIGHT_MOUSE_BUTTON;
+  }
+  if (newButtons & MiddleButton) {
+    cme.modifiers |= EVENTFLAG_MIDDLE_MOUSE_BUTTON;
+  }
+  if (ev.mWheelDeltaY != 0 || ev.mWheelDeltaX != 0) {
+    host->SendMouseWheelEvent(cme, ev.mWheelDeltaX, ev.mWheelDeltaY);
   }
 
   if (mCursorButtons == newButtons) {
@@ -491,7 +501,16 @@ void ChromiumPageSource::Client::PostCursorEvent(const CursorEvent& ev) {
   const auto up = mCursorButtons & ~newButtons;
   using enum cef_mouse_button_type_t;
   if (down & LeftButton) {
-    host->SendMouseClickEvent(cme, MBT_LEFT, /* up = */ false, 1);
+    const auto now = std::chrono::steady_clock::now();
+    const auto maxDt = std::chrono::milliseconds(GetDoubleClickTime());
+    const bool isDbl = (mLastLeftClickAt.time_since_epoch().count() != 0)
+      && ((now - mLastLeftClickAt) <= maxDt)
+      && (std::abs(cme.x - mLastLeftClickX) <= 6)
+      && (std::abs(cme.y - mLastLeftClickY) <= 6);
+    mLastLeftClickAt = isDbl ? std::chrono::steady_clock::time_point {} : now;
+    mLastLeftClickX = cme.x;
+    mLastLeftClickY = cme.y;
+    host->SendMouseClickEvent(cme, MBT_LEFT, /* up = */ false, isDbl ? 2 : 1);
   }
   if (up & LeftButton) {
     host->SendMouseClickEvent(cme, MBT_LEFT, /* up = */ true, 1);
@@ -502,7 +521,87 @@ void ChromiumPageSource::Client::PostCursorEvent(const CursorEvent& ev) {
   if (up & RightButton) {
     host->SendMouseClickEvent(cme, MBT_RIGHT, /* up = */ true, 1);
   }
+  if (down & MiddleButton) {
+    host->SendMouseClickEvent(cme, MBT_MIDDLE, /* up = */ false, 1);
+  }
+  if (up & MiddleButton) {
+    host->SendMouseClickEvent(cme, MBT_MIDDLE, /* up = */ true, 1);
+  }
   mCursorButtons = newButtons;
+}
+
+void ChromiumPageSource::Client::SendTextInput(std::string_view utf8Text) {
+  if (utf8Text.empty() || !this->GetBrowser()) {
+    return;
+  }
+  auto host = this->GetBrowser()->GetHost();
+  if (!host) {
+    return;
+  }
+  const int wideLen = MultiByteToWideChar(
+    CP_UTF8, 0, utf8Text.data(), static_cast<int>(utf8Text.size()), nullptr, 0);
+  if (wideLen <= 0) {
+    return;
+  }
+  std::wstring wide(static_cast<size_t>(wideLen), L'\0');
+  MultiByteToWideChar(
+    CP_UTF8,
+    0,
+    utf8Text.data(),
+    static_cast<int>(utf8Text.size()),
+    wide.data(),
+    wideLen);
+
+  for (wchar_t ch: wide) {
+    CefKeyEvent ke {};
+    ke.type = KEYEVENT_CHAR;
+    ke.windows_key_code = static_cast<int>(ch);
+    ke.character = static_cast<decltype(ke.character)>(ch);
+    ke.unmodified_character = static_cast<decltype(ke.unmodified_character)>(ch);
+    host->SendKeyEvent(ke);
+  }
+}
+
+void ChromiumPageSource::Client::SendKeyInput(
+  uint16_t virtualKey,
+  uint8_t modifiers) {
+  if (!virtualKey || !this->GetBrowser()) {
+    return;
+  }
+  auto host = this->GetBrowser()->GetHost();
+  if (!host) {
+    return;
+  }
+  uint32_t cefMods = 0;
+  if (modifiers & 1u) {
+    cefMods |= EVENTFLAG_SHIFT_DOWN;
+  }
+  if (modifiers & 2u) {
+    cefMods |= EVENTFLAG_CONTROL_DOWN;
+  }
+  if (modifiers & 4u) {
+    cefMods |= EVENTFLAG_ALT_DOWN;
+  }
+
+  CefKeyEvent down {};
+  down.type = KEYEVENT_RAWKEYDOWN;
+  down.windows_key_code = static_cast<int>(virtualKey);
+  down.native_key_code = static_cast<int>(MapVirtualKeyW(virtualKey, MAPVK_VK_TO_VSC) << 16);
+  down.modifiers = cefMods;
+  host->SendKeyEvent(down);
+
+  if (modifiers == 0 && (virtualKey == VK_RETURN || virtualKey == VK_TAB)) {
+    CefKeyEvent ch {};
+    ch.type = KEYEVENT_CHAR;
+    ch.windows_key_code = static_cast<int>(virtualKey);
+    ch.character = static_cast<decltype(ch.character)>((virtualKey == VK_RETURN) ? 0x0Du : 0x09u);
+    ch.unmodified_character = ch.character;
+    host->SendKeyEvent(ch);
+  }
+
+  CefKeyEvent up = down;
+  up.type = KEYEVENT_KEYUP;
+  host->SendKeyEvent(up);
 }
 
 task<JSAPIResult> ChromiumPageSource::Client::SetPreferredPixelSize(

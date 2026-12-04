@@ -54,6 +54,12 @@ class BrowserTab final : public TabBase,
   [[nodiscard]]
   task<void> SetBackgroundTransparent(bool);
 
+  void SendTextInput(KneeboardViewID view, std::string_view utf8Text);
+  void SendKeyInput(
+    KneeboardViewID view,
+    uint16_t virtualKey,
+    uint8_t modifiers);
+
  private:
   BrowserTab(
     const audited_ptr<DXResources>&,

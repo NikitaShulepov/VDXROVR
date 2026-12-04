@@ -329,6 +329,25 @@ void ChromiumPageSource::PostCustomAction(
   this->GetOrCreateClient(view)->PostCustomAction(actionID, arg);
 }
 
+void ChromiumPageSource::SendTextInput(
+  KneeboardViewID view,
+  std::string_view utf8Text) {
+  if (this->GetPageCount() == 0) {
+    return;
+  }
+  this->GetOrCreateClient(view)->SendTextInput(utf8Text);
+}
+
+void ChromiumPageSource::SendKeyInput(
+  KneeboardViewID view,
+  uint16_t virtualKey,
+  uint8_t modifiers) {
+  if (this->GetPageCount() == 0) {
+    return;
+  }
+  this->GetOrCreateClient(view)->SendKeyInput(virtualKey, modifiers);
+}
+
 fire_and_forget ChromiumPageSource::OpenDeveloperToolsWindow(
   KneeboardViewID view,
   PageID) {
